@@ -1,13 +1,17 @@
 # wechat-ilink-muse-bridge
 
-[![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
+[![CI](https://github.com/TennoClash/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/TennoClash/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
 [中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
 
-**把 Muse（Meta 的个人 AI 助理）接进微信。**
+**把 Muse（个人 AI 助理）以精简加固模式接进微信（`muse-hardened` 分支）。**
+
+> **Fork 说明**：本仓库基于上游 `gfydfhcf/wechat-ilink-muse-bridge` 基线 commit `30e9a25` 改造，
+> 定位为**「安静的传话筒」**：保留收消息、连发合并、唤醒 Muse 专用旁聊、回消息、主动推送与全部上游安全基线；
+> 默认关闭自动更新/订阅全家桶与明文 `chatlog.md`；新增 7 天媒体与残留清理、角色分级与带外核验、8 态受众分级跨旁聊快照与 `append-memory-event`、以及按收件人隔离的主动推送补发队列。
+> 全部扩展逻辑位于独立外挂模块 [`muse_ext.py`](muse_ext.py)，`main` 分支保持纯净镜像上游以便后续无痛合并，详见 [`docs/UPSTREAM_SYNC.md`](docs/UPSTREAM_SYNC.md)。
 
 基于腾讯官方 iLink / ClawBot 协议（`ilinkai.weixin.qq.com`），扫码授权后，
 你的 Muse 分身就能在微信里实时收发消息：你发微信，它秒回；它也能
@@ -31,23 +35,21 @@
 把这句话发给你的 Muse：
 
 ```
-帮我用 wechat-ilink-muse-bridge 把微信接入你：https://github.com/gfydfhcf/wechat-ilink-muse-bridge
+帮我用我的加固 Fork 把微信接入你（人工审 diff 后安装）：https://github.com/TennoClash/wechat-ilink-muse-bridge（分支 muse-hardened）
 ```
 
-它会按仓库根目录的 [`AGENTS.md`](AGENTS.md) 自己完成部署，你只需要
+它会按仓库根目录的 [`AGENTS.md`](AGENTS.md) 配合完成部署，你只需要
 在扫码那一步拿出微信扫一下。
 
 登录后它还会请你在 **10 分钟内给机器人发第一条消息**完成主人绑定：
-第一个发信的账号即成为 Owner，并会收到四条欢迎消息（含一条订阅更新提醒的提问）；超时没发，
+第一个发信的账号即成为 Owner，并会收到三条纯功能欢迎消息；超时没发，
 它会再次提醒你并重开绑定窗口。
 
-部署完成后还有一个日常流程值得知道：**添加新发信人**。名单外的人
-（比如你自己的另一个微信号）给机器人发消息时不会被理会，但其 ID
-会记进 `data/unknown_senders.json`（待批名单）。想放行时，直接在
-Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把待批 ID
-连同出现次数列给你确认，再写入 `owner.json`，下一轮轮询即生效。
-批准只能从主聊天发起——微信对话里说得再好听也不算数，这是防陌生人
-把自己"聊进"白名单的锁。
+部署完成后还有一个日常流程值得知道：**角色分级添加新发信人（带外核验）**。名单外的人
+（比如家庭成员 `member`）给机器人发消息时不会被理会，其 ID 与一次性核验词的加盐哈希
+（不存明文）会记进 `data/unknown_senders.json`（带过期 TTL）。确认归属后，在 Muse 非微信主聊天中执行：
+`python3 ilink.py approve-sender <id> --role member --verify-word "<词>" --by commander --channel main_chat`。
+批准只能从非微信可信渠道发起——微信内任何账号（含 Owner 本人）均不得批准白名单变更。
 
 ## 特性
 
@@ -90,16 +92,30 @@ Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把�
   （文字、文件都行）：poll 保留服务端下发的引用关系，本地缓存 id→原文
   30 天/1 万条，机器人自发消息也进缓存；缓存建立之前的旧消息无法事后
   补（服务端没有按 id 取原文的接口）
-- **订阅更新提醒 + 一句话安装** — `version-check` 查上游最新 Release；
-  主人回“订阅”即开通，通知只发已订阅主人、每版本一次；回“安装更新”
-  即在后台装新版（先全部校验、再全部替换，失败回滚，状态文件不碰）
+- **人工审 diff 升级（A1 默认禁用自动更新与订阅）** — `update-to`、
+  `version-check --notify`、`subscribe`/`unsubscribe`、`update-offer-check`
+  保留代码但默认关闭（需显式 `ILINK_ENABLE_AUTO_UPDATE=1`），无任何后台自动
+  检查/推送，升级走人工审 diff 与 `git merge upstream/main`
+- **默认无明文聊天副本（A2/A3）** — `append-chatlog` 默认拒写（需显式
+  `ILINK_CHATLOG=1`），不调度 `rotate-chatlog`；dispatcher 每日跑 `media-prune`
+  （`prune-state --max-age-days 7`）同步清理 7 天以上未引用媒体、过期引用缓存、
+  过期残留批次与待批陌生人
+- **角色分级与跨旁聊受众快照（A4/A5）** — `owner` / `member` 角色分离（`member_ids`
+  回滚基线 `30e9a25` 时自动 fail-closed 不提权），入站消息自带代码生成的 `sender_id` + `role`，
+  `ilink-warm-wait.sh` 遇角色切换自动 `ROLE_SWITCH` 防上下文串味；快照支持 8 态防注入校验
+  （`check-snapshot` / `read-snapshot` / `write-snapshot`），写回事件经
+  `append-memory-event`（固定 `status=proposed` + secret 拦截 + 200 行裁剪），废止自动合并
+- **按收件人隔离的主动推送补发（B1）** — `proactive` 因 `context_token` 失效失败时可入队
+  `proactive_retry_queue.json`（上限 24h、绑定 `recipient_id + role`、经 `send_ledger` 防崩重、
+  `--sensitive` 禁止入队），仅在**同一收件人**新消息提交后补发，绝不跨账号串发
 - **存活看门狗** — hook 每轮 touch 心跳，`ilink.py watchdog` 判 30 分钟
   过期，15 分钟 cron 首报 + 恢复报、重复过期静默；桥有意停用时 touch
   维护标记即可静音
-- **运维命令** — `rollback`（从最新 .bak-* 备份恢复）、`stats`（纯本地
-  快照，不调服务端）、`preflight`（登录前环境预检）、`smoke-test`
-  （端到端冒烟自检）、`prune-media`（媒体保留清理）、`rotate-chatlog`
-  （往月对话记录归档），详见下方速查表
+- **运维命令与专项手册** — `rollback`（从最新 .bak-* 备份恢复）、`stats`、
+  `preflight`、`smoke-test`、`prune-state` / `prune-media`、`ack-batch`、
+  换窗手册 [`docs/muse-window-rotation.md`](docs/muse-window-rotation.md)、
+  备份归属清单 [`docs/backup-inventory.md`](docs/backup-inventory.md)、
+  上游同步与回滚手册 [`docs/UPSTREAM_SYNC.md`](docs/UPSTREAM_SYNC.md)
 - **打磨拟人化的回复** — 回复先像人打字：长句拆成短句，先给结论
   再说细节，说大白话、不用模板套话；内容自然分段时拆成 2~3 个短
   气泡（先接一句、再说正事、最后问一句），不把一句话硬切成两半；
@@ -188,16 +204,13 @@ hook 下一轮自动恢复拉消息。
 自己重叠，与驱动锁分工不同。两个驱动必须指向同一个状态目录，
 锁才共享。
 
-**维护任务分发器**：桥的 8 个维护定时任务并成一个 cron 入口
-（`ilink-dispatch`，每 2 分钟跑 `examples/muse-hook/ilink-dispatch.sh`）：
-keeper 每轮、pending 看门狗与 warm-typing 每 5 分钟、存活看门狗
-每 15 分钟、提醒巡查每 15 分钟、快照每小时、事件合并每天 07:54、
-chatlog 轮转每月 1 号。分发器只负责“到没到时间、该跑哪个、跑完
-汇总”，不重写子任务逻辑；到期的动脑任务打印 `DUE:<task>` 由
-agent 执行，执行完调 `--mark-done <task>` 更新时间戳。一轮里
-某个子任务失败不堵后面的（打印 `DISPATCH_FAIL` 继续跑）。
-新部署只建这一个 cron，不要再建 8 个分开的任务；老部署按
-`AGENTS.md` §2.5 迁移（先建分发器、验证跑起来一轮、再删 8 个旧任务）。
+**维护任务分发器**：统一由单个 cron 入口（`ilink-dispatch`，每 2 分钟跑
+`examples/muse-hook/ilink-dispatch.sh`）调度：`keeper` 每轮、`pending-watchdog`
+与 `warm-typing` 每 5 分钟、`watchdog` 与 `reminder-watch` 每 15 分钟、
+`context-refresh` 每小时、`media-prune` 每日（`prune-state --max-age-days 7`）。
+`memory-merge` DUE 与 `chatlog-rotate` 已默认禁用。分发器只负责“到没到时间、
+该跑哪个、跑完汇总”，到期的动脑任务打印 `DUE:<task>` 由 agent 执行后调
+`--mark-done <task>`。一轮里某个子任务失败不堵后面的（打印 `DISPATCH_FAIL` 继续跑）。
 
 **keeper**（`ilink-keeper.sh`，由分发器每轮调用）：unit 丢了从
 home 备份恢复并拉起服务，服务 inactive 就 start；pending 积压
@@ -219,7 +232,7 @@ python3 ilink.py qrcode
 python3 ilink.py login <qrcode-id>     # 登录态存入 data/session.json
 
 # 2. 绑定主人（必需）：开启 10 分钟绑定窗口，然后给机器人发一条任意消息。
-#    第一个发信的账号即成为 Owner，机器人会连发四条欢迎消息确认绑定（含一条订阅更新提醒的提问）；
+#    第一个发信的账号即成为 Owner，机器人会连发三条纯功能欢迎消息确认绑定；
 #    超时没人发消息会输出 BIND_TIMEOUT，再次运行本命令重开窗口即可。
 python3 ilink.py bind
 
@@ -256,25 +269,24 @@ docker compose up -d                                        # 默认 --echo 模�
 python3 ilink.py bind                                   # 绑定主人（10 分钟窗口，首个发信人成为 Owner）
 python3 ilink.py poll                                   # 拉一轮新消息（JSON）
 python3 ilink.py send <user_id> <context_token> -       # 发回复（正文走 stdin）
-python3 ilink.py proactive <user_id> -                  # 主动推送（正文走 stdin）
-python3 ilink.py typing <user_id> <start|stop>          # 显示/取消"正在输入"
-python3 ilink.py send-image <user_id> <ctx> <图片路径>   # 回复一张图片
-python3 ilink.py send-file <user_id> <ctx> <文件路径>    # 回复一个文件
-python3 ilink.py send-video <user_id> <ctx> <视频路径>   # 回复一个视频
-python3 ilink.py proactive-image <user_id> <图片路径>    # 主动推送图片
-python3 ilink.py proactive-file <user_id> <文件路径>     # 主动推送文件
-python3 ilink.py proactive-video <user_id> <视频路径>    # 主动推送视频
-python3 ilink.py version-check [--notify]              # 查上游最新 Release（--notify 只发已订阅主人）
-python3 ilink.py subscribe <owner_id>                  # 开通更新提醒
-python3 ilink.py unsubscribe <owner_id>                # 取消更新提醒
-python3 ilink.py update-to <tag> [--hook-dir <dir>]    # 装指定 Release（两阶段、失败回滚）
+python3 ilink.py proactive <user_id> - [--sensitive]    # 主动推送（--sensitive 不进补发队列）
+python3 ilink.py flush-proactive <user_id>              # 按收件人补发未过期主动推送（B1）
+python3 ilink.py proactive-queue                        # 查看补发队列元数据（无正文）
+python3 ilink.py pending-senders                        # 查看未过期待批陌生人（无明文）
+python3 ilink.py approve-sender <id> --role member --verify-word <词> --by commander --channel main_chat
+python3 ilink.py revoke-sender <id> --by commander --channel main_chat
+python3 ilink.py check-snapshot --role <owner|member>   # 快照 8 态防注入自检（A5）
+python3 ilink.py read-snapshot --role <owner|member>    # 按受众 fail-closed 读取快照（A5）
+python3 ilink.py write-snapshot --source main-chat --audience owner  # 写带哈希/脱敏检查快照
+python3 ilink.py append-memory-event --type fact --sender-id <id> --role owner --ref <msg_id> --content "..."
+python3 ilink.py prune-state [--max-age-days 7] [--dry-run]  # 媒体与明文状态残留统一清理（A3）
+python3 ilink.py ack-batch                              # worker 回复后立即清除 processing 批次
 python3 ilink.py rollback [--hook-dir <dir>]           # 从最新 .bak-* 备份恢复
 python3 ilink.py watchdog [--max-age-mins N]           # hook 心跳看门狗（默认 30 分钟）
-python3 ilink.py warm-typing                           # 预热 typing 票据（只刷新缓存，不亮提示）
+python3 ilink.py warm-typing                           # 预热 typing 票据（owner + member）
 python3 ilink.py stats                                 # 本地快照（不调服务端）
 python3 ilink.py preflight                             # 登录前环境预检
-python3 ilink.py rotate-chatlog                        # 往月对话记录归档
-python3 ilink.py prune-media [--dry-run]               # 媒体保留清理（默认 30 天 + 500MB）
+python3 ilink.py prune-media [--max-age-days 7] [--dry-run]  # 媒体保留清理（默认 7 天 + 500MB）
 python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
 ```
 
@@ -283,13 +295,10 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
 不行）：发送账本、审计日志、pending 队列、contacts 缓存都在里面，
 丢了它们就丢了去重历史（账本丢了但审计还在时 `health` 会告警）。
 
-生产移植：`python3 port_from_repo.py [目标目录]` 把仓库版 `ilink.py`
-移植到生产式部署（只改 BRIDGE 硬编码，其余逐字节一致；流程是
-备份→替换→编译→一致性检查→`health` 门禁→只留最近 10 个备份）。
-它只覆盖 `ilink.py` 一个文件，不覆盖 hook 脚本——hook 脚本走
-`ilink.py update-to --hook-dir <dir>`，五个脚本（`ilink-watch.sh`、
-`ilink-warm-wait.sh`、`ilink-dispatch.sh`、`ilink-keeper.sh`、
-`ilink-pending-watchdog.sh`）都在更新覆盖范围里，见下节。
+生产移植：`python3 port_from_repo.py [目标目录]` 会同时把 `ilink.py` 与外挂模块
+`muse_ext.py` 移植到生产式部署（只改 `ilink.py` 的 BRIDGE 硬编码，自动校验编译与
+`health` 门禁）；hook 脚本（`examples/muse-hook/` 下 5 个脚本）由人工审 diff 后手工同步到
+`~/hooks/scripts/`，不走自动更新。
 
 ## 已知限制（先说丑话）
 
@@ -344,20 +353,12 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   谁说有谁就是在用逆向协议（有封号风险）。
 - **出口网络要稳**：长轮询连接会被跨国链路偶发切断，客户端需退避重连
   （本仓库已处理，日志里 `POLL_ERROR` 是常客，不影响使用）。
-- **更新：代码可自动升，契约（AGENTS.md）不行**：订阅更新提醒后，
-  有新版时机器人会在微信里发通知并附更新摘要，回“安装更新”即可在
-  后台把 ilink.py 和 hook 脚本换成新版（先全部校验、再全部替换，
-  失败回滚，状态文件一律不碰）。但 AGENTS.md 目前无法实现自动升级，
-  需要手动去改——凡是改了契约的版本，更新程序会把新版 AGENTS.md
-  下载到部署目录的 AGENTS.md.new 备查，对照改一下定义才能生效；
-  更新完的消息里也会写明这一点。只装 Release tag，不装 main 的
-  最新代码，也不认任意链接。更新校验的信任锚是 GitHub 账号安全：
-  hash 与代码同出一个 release，无签名（sigstore/GPG 是后续方向）。
-- **微信内斜杠命令：不做**：微信不像 Telegram，输入 / 不会弹出
-  命令菜单，斜杠命令发出去只是普通文字、没有发现入口；分身是
-  LLM，自然语言已覆盖同类意图（“状态怎么样”“忘掉上面说的”
-  直接说就行）；必须精确执行的动作（订阅/取消订阅/安装更新）
-  用精确关键词匹配实现，不走斜杠。
+- **升级策略：人工审 diff，默认关闭自动更新**：本加固 Fork 默认禁用 `update-to`、
+  `version-check --notify`、`subscribe`/`unsubscribe`、`update-offer-check`
+  （代码保留以兼容回滚，仅当显式设置 `ILINK_ENABLE_AUTO_UPDATE=1` 时开放）。
+  升级通过 `git fetch upstream` → 审 diff → 跑全量测试与不变量门禁后手工部署，详见
+  [`docs/UPSTREAM_SYNC.md`](docs/UPSTREAM_SYNC.md)。
+- **微信内斜杠命令：不做**：微信不提供命令菜单，也不在微信内响应任何管理/订阅/更新触发词。
 
 ## 事故手记：分身有天半夜发了句 --key
 

@@ -107,21 +107,25 @@ WeChat の会話内からは決して行えません。このロックにより�
   （30 日 / 1 万件、bot 自身のメッセージを含む）を保持します。キャッシュが存在する前の
   メッセージは後から復元できません。サーバーには
   id で取得するエンドポイントがないためです
-- **購読制のアップデートリマインダー + 一言でインストール** —
-  `version-check` は upstream の最新 Release を照会します。Owner は
-  「订阅」と返信して購読し、通知は購読した Owner にのみ
-  バージョンごとに 1 回届きます。「安装更新」と返信すると新しいリリースを
-  バックグラウンドでインストールします（まずすべてを検証してから入れ替え、失敗時はロールバックし、
-  状態ファイルには触れません）
+- **手動 diff レビューによる更新（自動更新・購読はデフォルト無効）** —
+  `update-to`、`version-check --notify`、`subscribe`/`unsubscribe`、
+  `update-offer-check` はロールバック互換のためコードを残しつつデフォルト無効
+  （`ILINK_ENABLE_AUTO_UPDATE=1` 明示時のみ有効）。更新手順は `docs/UPSTREAM_SYNC.md` を参照
+- **平文 chatlog デフォルト無効 + 7 日間の状態クリーンアップ** —
+  `append-chatlog` は `ILINK_CHATLOG=1` 未設定時に拒否。dispatcher は毎日
+  `media-prune`（`prune-state --max-age-days 7`）を実行し、`chatlog-rotate` と
+  自動 `memory-merge` を無効化
+- **ロール別ホワイトリスト・スナップショット 8 状態検証・B1 受信者別再送** —
+  `owner`/`member` 分離（`member_ids` によりロールバック時は fail-closed）、
+  帯域外検証ワード承認、`check-snapshot`/`read-snapshot`/`write-snapshot`、
+  `append-memory-event`（`status=proposed` 固定＋機密検出）、`--sensitive` 対応の B1 再送キュー
 - **死活監視ウォッチドッグ** — hook は実行のたびにハートビートを touch します。
   `ilink.py watchdog` は 30 分経過すると古いと判定し、15 分ごとの
   cron が最初の検出と復旧を報告します。繰り返しの古い状態は
   通知しません。ブリッジを意図的に停止している間は、メンテナンスフラグで通知を止められます
-- **運用コマンド** — `rollback`（最新の .bak-* バックアップから
-  復元）、`stats`（オフラインのスナップショット、サーバー呼び出しなし）、`preflight`
-  （ログイン前の環境チェック）、`smoke-test`（エンドツーエンドのセルフチェック）、
-  `prune-media`（メディアの保持期間クリーンアップ）、`rotate-chatlog`（月次の
-  チャットログのアーカイブ）。下のチートシートを参照してください
+- **運用コマンド** — `rollback`、`stats`、`preflight`、`smoke-test`、
+  `prune-state` / `prune-media`、`ack-batch`、`check-snapshot`、
+  `read-snapshot`、`write-snapshot`、`append-memory-event`、`approve-sender`、`flush-proactive`
 - **人間らしい返信、磨き上げ済み** — 返信は人間がメッセージを打つように読めます。
   長い文は短い文に分け、結論を先に、その後に
   詳細を、テンプレート的な言い回しを使わず平易な言葉で書きます。自然に区切れる内容は
@@ -318,16 +322,12 @@ python3 ilink.py send-video <user_id> <ctx> <video>     # reply with a video
 python3 ilink.py proactive-image <user_id> <image>      # proactively push an image
 python3 ilink.py proactive-file <user_id> <file>        # proactively push a file
 python3 ilink.py proactive-video <user_id> <video>      # proactively push a video
-python3 ilink.py version-check [--notify]              # check upstream latest Release (--notify: subscribed owners only)
-python3 ilink.py subscribe <owner_id>                  # opt in to update reminders
-python3 ilink.py unsubscribe <owner_id>                # opt out of update reminders
-python3 ilink.py update-to <tag> [--hook-dir <dir>]    # install a Release tag (two-phase, rolls back on failure)
 python3 ilink.py rollback [--hook-dir <dir>]           # restore from the newest .bak-* backup
 python3 ilink.py watchdog [--max-age-mins N]           # hook heartbeat watchdog (default 30 minutes)
 python3 ilink.py stats                                 # offline snapshot (no server calls)
 python3 ilink.py preflight                             # pre-login environment check
-python3 ilink.py rotate-chatlog                        # archive past-month chatlog lines
-python3 ilink.py prune-media [--dry-run]               # media retention cleanup (default 30 days + 500MB)
+python3 ilink.py prune-state [--max-age-days 7]        # 7-day media + state residue cleanup
+python3 ilink.py prune-media [--max-age-days 7] [--dry-run]  # media retention cleanup
 python3 ilink.py smoke-test [--no-send]                # end-to-end self-check
 ```
 

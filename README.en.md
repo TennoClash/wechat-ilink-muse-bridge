@@ -111,22 +111,29 @@ keeps a stranger from talking their way onto the allowlist.
   (30 days / 10k entries, including the bot's own messages). Messages
   from before the cache existed can't be recovered afterwards — the
   server offers no fetch-by-id endpoint
-- **Subscription update reminders + one-sentence install** —
-  `version-check` queries the upstream latest Release; owners opt in by
-  replying "subscribe", notifications go only to subscribed owners once
-  per version, and replying "install update" installs the new release
-  in the background (verify everything first, then swap, roll back on
-  failure, state files untouched)
+- **Manual diff upgrades (auto-update & subscriptions disabled by default)** —
+  `update-to`, `version-check --notify`, `subscribe`/`unsubscribe`, and
+  `update-offer-check` remain in code for rollback compatibility but refuse
+  to run unless `ILINK_ENABLE_AUTO_UPDATE=1` is explicitly set; upgrades
+  follow manual diff review (see `docs/UPSTREAM_SYNC.md`)
+- **No plaintext chatlog by default + 7-day state hygiene** —
+  `append-chatlog` refuses writes unless `ILINK_CHATLOG=1`; the dispatcher
+  runs `media-prune` (`prune-state --max-age-days 7`) daily and disables
+  `chatlog-rotate` and automatic `memory-merge`
+- **Role-tiered allowlist & cross-sidechat snapshots** — `owner` / `member`
+  roles (`member_ids` fails closed on rollback to `30e9a25`), out-of-band
+  verification word approval, 8-state snapshot validation (`check-snapshot` /
+  `read-snapshot` / `write-snapshot`), `append-memory-event` (`status=proposed`
+  + secret scan), and recipient-bound B1 proactive retries
 - **Liveness watchdog** — the hook touches a heartbeat every run;
   `ilink.py watchdog` flags staleness after 30 minutes, a 15-minute
   cron reports the first sighting and the recovery, repeat staleness
   stays silent; a maintenance flag silences it while the bridge is
   intentionally stopped
-- **Ops commands** — `rollback` (restore from the newest .bak-*
-  backup), `stats` (offline snapshot, no server calls), `preflight`
-  (pre-login environment check), `smoke-test` (end-to-end self-check),
-  `prune-media` (media retention cleanup), `rotate-chatlog` (monthly
-  chatlog archiving); see the cheat sheet below
+- **Ops commands** — `rollback`, `stats`, `preflight`, `smoke-test`,
+  `prune-state` / `prune-media`, `ack-batch`, `check-snapshot`,
+  `read-snapshot`, `write-snapshot`, `append-memory-event`,
+  `approve-sender`, `flush-proactive`
 - **Human-like replies, polished** — replies read like a human texting:
   long sentences are broken into short ones, conclusion first, then
   detail, in plain words with no template phrasing; content that
@@ -322,16 +329,12 @@ python3 ilink.py send-video <user_id> <ctx> <video>     # reply with a video
 python3 ilink.py proactive-image <user_id> <image>      # proactively push an image
 python3 ilink.py proactive-file <user_id> <file>        # proactively push a file
 python3 ilink.py proactive-video <user_id> <video>      # proactively push a video
-python3 ilink.py version-check [--notify]              # check upstream latest Release (--notify: subscribed owners only)
-python3 ilink.py subscribe <owner_id>                  # opt in to update reminders
-python3 ilink.py unsubscribe <owner_id>                # opt out of update reminders
-python3 ilink.py update-to <tag> [--hook-dir <dir>]    # install a Release tag (two-phase, rolls back on failure)
 python3 ilink.py rollback [--hook-dir <dir>]           # restore from the newest .bak-* backup
 python3 ilink.py watchdog [--max-age-mins N]           # hook heartbeat watchdog (default 30 minutes)
 python3 ilink.py stats                                 # offline snapshot (no server calls)
 python3 ilink.py preflight                             # pre-login environment check
-python3 ilink.py rotate-chatlog                        # archive past-month chatlog lines
-python3 ilink.py prune-media [--dry-run]               # media retention cleanup (default 30 days + 500MB)
+python3 ilink.py prune-state [--max-age-days 7]        # 7-day media + state residue cleanup
+python3 ilink.py prune-media [--max-age-days 7] [--dry-run]  # media retention cleanup
 python3 ilink.py smoke-test [--no-send]                # end-to-end self-check
 ```
 
@@ -400,24 +403,11 @@ The data directory defaults to `./data/` and can be overridden with the
   occasionally cut long-polling connections; the client must back off and
   reconnect (handled here — `POLL_ERROR` lines in the log are regulars and
   harmless).
-- **Updates: code auto-upgrades, the contract (AGENTS.md) does not**:
-  after subscribing to release reminders, a new release brings a WeChat
-  notification with a summary, and replying "安装更新" installs the new
-  ilink.py and hook scripts in the background (verify everything first,
-  then swap everything, roll back on failure, state files never
-  touched). But AGENTS.md currently cannot auto-upgrade and must be
-  changed manually — whenever a release changes the contract, the
-  updater downloads the new AGENTS.md to AGENTS.md.new in the deployment
-  directory for reference, and the post-update message says so
-  explicitly. Only release tags are installed, never the latest code on
-  main, and never from an arbitrary URL.
-- **In-chat slash commands: not implemented**: unlike Telegram, WeChat
-  shows no command menu when you type `/` — a slash command is just
-  plain text with no discovery entry point. The bot is an LLM, so
-  natural language already covers the same intents ("how are you
-  doing?", "forget what I said above"); actions that must execute
-  exactly (subscribe/unsubscribe/install update) use exact keyword
-  matching instead of slashes.
+- **Updates: manual diff review only**: auto-update and subscription
+  commands are disabled by default (`ILINK_ENABLE_AUTO_UPDATE` unset).
+  Follow `docs/UPSTREAM_SYNC.md` to review and merge upstream updates.
+- **In-chat slash/admin commands: not implemented**: WeChat messages
+  never trigger updates, subscriptions, or whitelist changes.
 
 ## Incident log: the night the bot sent "--key"
 
