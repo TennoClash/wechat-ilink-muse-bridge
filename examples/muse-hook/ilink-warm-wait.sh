@@ -15,13 +15,16 @@
 # and prints exactly one line:
 #   NEW_MESSAGES  a batch is waiting in the pending queue — claim it
 #                 and handle it WITHOUT re-reading context files
+#   ROLE_SWITCH   a batch arrived for a different/mixed sender role than
+#                 this warm session (e.g. owner -> member): warm marker
+#                 removed; exit cleanly so a fresh worker starts isolated
 #   IDLE_TIMEOUT  nobody spoke for ILINK_WARM_IDLE seconds — exit
 #   TOTAL_CAP     this warm session hit ILINK_WARM_TOTAL seconds
 #                 since it started — exit (next message wakes fresh)
 #
 # Env: ILINK_HOOK_STATE_DIR (legacy alias ILINK_HOOK_STATE),
 #      ILINK_WARM_IDLE (default 180), ILINK_WARM_TOTAL (default 1800),
-#      ILINK_WARM_POLL (default 5).
+#      ILINK_WARM_POLL (default 5), ILINK_WARM_ROLE (optional: owner|member).
 set -uo pipefail
 # M-04 (same as ilink-watch.sh): the warm marker is written via a
 # tmp file + mv, so the umask decides its mode — 077 keeps it 0600.
@@ -33,6 +36,7 @@ PENDING=$STATE_DIR/ilink-pending.json
 IDLE=${ILINK_WARM_IDLE:-180}
 TOTAL=${ILINK_WARM_TOTAL:-1800}
 POLL=${ILINK_WARM_POLL:-5}
+WARM_ROLE=${1:-${ILINK_WARM_ROLE:-}}
 
 now_s=$(date +%s)
 # Continue `since` from an existing marker so the total cap spans the
@@ -50,10 +54,18 @@ deadline=$((activity + IDLE))
 
 write_marker() {
   local tmp="$WARM.tmp.$$"
-  jq -n --argjson s "$since" --argjson a "$activity" \
-        --argjson h "$(date +%s)" --argjson u "$cap" \
-        '{since: $s, activity: $a, heartbeat: $h, until: $u}' \
-        > "$tmp" 2>/dev/null && mv "$tmp" "$WARM" 2>/dev/null || true
+  if [ -n "$WARM_ROLE" ]; then
+    jq -n --argjson s "$since" --argjson a "$activity" \
+          --argjson h "$(date +%s)" --argjson u "$cap" \
+          --arg r "$WARM_ROLE" \
+          '{since: $s, activity: $a, heartbeat: $h, until: $u, role: $r}' \
+          > "$tmp" 2>/dev/null && mv "$tmp" "$WARM" 2>/dev/null || true
+  else
+    jq -n --argjson s "$since" --argjson a "$activity" \
+          --argjson h "$(date +%s)" --argjson u "$cap" \
+          '{since: $s, activity: $a, heartbeat: $h, until: $u}' \
+          > "$tmp" 2>/dev/null && mv "$tmp" "$WARM" 2>/dev/null || true
+  fi
 }
 write_marker
 
@@ -62,6 +74,15 @@ while :; do
   if [ -s "$PENDING" ]; then
     cnt=$(jq '[.msgs[]?] | length' "$PENDING" 2>/dev/null || echo 0)
     if [ "${cnt:-0}" -gt 0 ] 2>/dev/null; then
+      # MUSE_EXT(A4/A5): prevent cross-role context leakage in warm sessions.
+      if [ -n "$WARM_ROLE" ]; then
+        p_roles=$(jq -r '[.msgs[]?.role // "unknown"] | unique | join(",")' "$PENDING" 2>/dev/null || echo "")
+        if [ "$p_roles" != "$WARM_ROLE" ]; then
+          rm -f "$WARM"
+          echo ROLE_SWITCH
+          exit 0
+        fi
+      fi
       # Keep the marker: its heartbeat going stale is what re-arms the
       # hook if this worker dies before claiming the batch.
       echo NEW_MESSAGES

@@ -21,6 +21,8 @@
 # 未认领时 mtime 就是批次落地时间（与 hook 的 stale-recovery 同一语义）。
 # 不读消息正文，不碰队列文件，只读。
 set -euo pipefail
+# MUSE_EXT: keep watchdog state file 0600
+umask 077
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
 BRIDGE=${ILINK_BRIDGE_DIR:-$HOME/workspace/wechat-bridge}

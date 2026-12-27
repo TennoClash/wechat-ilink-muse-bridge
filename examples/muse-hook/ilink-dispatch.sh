@@ -54,6 +54,8 @@
 #   ILINK_DISPATCH_MERGE_TARGET      事件合并的当日目标 epoch（默认当天 07:54，测试时覆盖）
 #   ILINK_DISPATCH_ROTATE_TARGET     轮转的当月目标 epoch（默认当月 1 号 03:54，测试时覆盖）
 set -uo pipefail
+# MUSE_EXT: unify 0600 permissions for dispatcher state/lock files
+umask 077
 
 # 时区钉死上海：宿主时钟是 UTC，而每日 07:54 / 每月 1 号 03:54 的
 # 目标时间是上海墙钟时间。不钉 TZ 时 `date -d "07:54:00"` 按 UTC
@@ -75,7 +77,11 @@ ILINK_PY=(${ILINK_DISPATCH_ILINK_PY:-python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}"
 NOW=$(date +%s)
 mkdir -p "$STATE_DIR"
 
-TASKS="keeper pending-watchdog warm-typing watchdog reminder-watch context-refresh memory-merge chatlog-rotate"
+# MUSE_EXT(A2/A3/A5): added media-prune (default 7d + state hygiene);
+# disabled memory-merge (requires manual/main-chat review) and chatlog-rotate (chatlog off by default).
+TASKS="keeper pending-watchdog warm-typing watchdog reminder-watch context-refresh media-prune"
+MEDIA_PRUNE_INTERVAL=${ILINK_DISPATCH_MEDIA_PRUNE_INTERVAL:-86400}
+MEDIA_PRUNE_MAX_AGE_DAYS=${ILINK_MEDIA_MAX_AGE_DAYS:-7}
 
 # --- 状态文件读写（原子替换；文件损坏时视为全 0，下轮全部到期跑一次）---
 state_get() {
@@ -181,16 +187,12 @@ if due_interval context-refresh 3600; then
   echo "DUE:context-refresh"
 fi
 
-# --- 每天 07:54 后：事件合并（DUE，agent 做）---
-MERGE_TARGET=${ILINK_DISPATCH_MERGE_TARGET:-$(date -d "$(date +%F) 07:54:00" +%s)}
-if due_after memory-merge "$MERGE_TARGET"; then
-  echo "DUE:memory-merge"
+# --- MUSE_EXT(A3) 满 24 小时：媒体与明文状态残留清理（默认保留 7 天）---
+if due_interval media-prune "$MEDIA_PRUNE_INTERVAL"; then
+  run_due_task media-prune "${ILINK_PY[@]}" prune-state --max-age-days "$MEDIA_PRUNE_MAX_AGE_DAYS"
 fi
 
-# --- 每月 1 号 03:54 后：轮转（脚本型）---
-ROTATE_TARGET=${ILINK_DISPATCH_ROTATE_TARGET:-$(date -d "$(date +%Y-%m)-01 03:54:00" +%s)}
-if due_after chatlog-rotate "$ROTATE_TARGET"; then
-  run_due_task chatlog-rotate "${ILINK_PY[@]}" rotate-chatlog
-fi
+# --- MUSE_EXT(A5): memory-merge DUE 已禁用（不再自动合并进长期记忆）---
+# --- MUSE_EXT(A2): chatlog-rotate 已禁用（明文 chatlog 默认关闭）---
 
 exit 0

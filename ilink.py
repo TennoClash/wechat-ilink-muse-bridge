@@ -74,6 +74,8 @@ import time
 import urllib.error
 import urllib.request
 
+import muse_ext  # MUSE_EXT: hardened sidecar module (A1-A5, B1)
+
 try:
     import fcntl
 except ImportError:  # Windows has no fcntl: the ledger lock degrades
@@ -890,8 +892,8 @@ def cmd_fetch_media(argv=None):
     return 0
 
 
-MEDIA_PRUNE_MAX_AGE_DAYS = 30  # align with QUOTE_CACHE_TTL: a quoted
-# original expires from the cache after the same window
+# MUSE_EXT(A3): default media retention hardened to 7 days (override via --max-age-days or ILINK_MEDIA_MAX_AGE_DAYS)
+MEDIA_PRUNE_MAX_AGE_DAYS = int(os.environ.get("ILINK_MEDIA_MAX_AGE_DAYS", "7"))
 MEDIA_PRUNE_MAX_TOTAL_BYTES = 500 * 1024 * 1024
 
 
@@ -1354,6 +1356,8 @@ def cmd_subscribe(owner_id):
     subscription file fails the command (never silently rebuild it
     empty), and a failed save fails it too — printing SUBSCRIBED for
     a subscription that did not persist would be a lie."""
+    if not muse_ext.require_auto_update("subscribe"):  # MUSE_EXT(A1)
+        return 1
     try:
         state = _load_version_notify()
     except VersionNotifyCorrupt as e:
@@ -1376,6 +1380,8 @@ def cmd_unsubscribe(owner_id):
     any pending subscribe question. Same fail-closed rules as
     cmd_subscribe: a corrupt file or a failed save fails the
     command instead of printing UNSUBSCRIBED for nothing."""
+    if not muse_ext.require_auto_update("unsubscribe"):  # MUSE_EXT(A1)
+        return 1
     try:
         state = _load_version_notify()
     except VersionNotifyCorrupt as e:
@@ -1439,6 +1445,8 @@ def cmd_version_check(notify=False):
     release-notes excerpt and the install question, and a successful
     send writes an update_offer marker (tag, owners, time) that the
     worker uses to recognize an affirmative reply as 'install it'."""
+    if notify and not muse_ext.require_auto_update("version-check --notify"):  # MUSE_EXT(A1)
+        return 1
     rel, status, retry_after = _fetch_latest_release()
     if rel is not None:
         if rel.get("tag_name"):
@@ -1649,6 +1657,9 @@ def cmd_update_offer_check(owner_id=None):
     owner mismatch is NOT cleared — the offer may still be valid
     for one of the notified owners. A missing marker file is the
     normal 'no offer was made' state, not an error in the file."""
+    marker = None
+    if not muse_ext.require_auto_update("update-offer-check"):  # MUSE_EXT(A1)
+        return 1
     marker = _load_update_offer()
     if not marker:
         if os.path.exists(UPDATE_OFFER_FILE):
@@ -2021,6 +2032,8 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     refuses older tags (never downgrade) and tags with '/' or '..'.
     script_path defaults to the running script file (tests pass a temp
     path so the repo file is never touched)."""
+    if not muse_ext.require_auto_update("update-to"):  # MUSE_EXT(A1)
+        return 1
     tag = (tag or "").strip()
     if not UPDATE_TAG_RE.match(tag):
         print("UPDATE_FAILED:bad_tag")
@@ -2671,21 +2684,29 @@ def load_owner_ids():
     OwnerConfigError instead: callers on the poll/commit path fail
     closed on it (no cursor advance), while recovery paths (re-bind)
     may treat it as unbound."""
+    # MUSE_EXT(A4): validate full role schema (including member_ids/roles) fail-closed,
+    # while returning strictly owner-role IDs here (rollback-safe separation).
+    role_map = muse_ext.load_role_map(BRIDGE, error_cls=OwnerConfigError)
+    return {sid for sid, role in role_map.items() if role == "owner"}
+
+
+def _load_allowlist_roles():
+    """MUSE_EXT(A4): Return {sender_id: 'owner'|'member'} fail-closed.
+    Merges load_owner_ids() so monkey-patched upstream tests stay compatible."""
+    owners = load_owner_ids()
+    role_map = muse_ext.load_role_map(BRIDGE, error_cls=OwnerConfigError)
+    for oid in owners:
+        role_map.setdefault(str(oid), "owner")
+    return role_map
+
+
+def _allowlist_ids_lenient():
+    """MUSE_EXT(A4): Lenient allowlist (owner + member) for typing warmup/indicator."""
     try:
-        with open(os.path.join(BRIDGE, "owner.json")) as f:
-            data = json.load(f)
-    except FileNotFoundError:
+        return set(_load_allowlist_roles().keys())
+    except OwnerConfigError as e:
+        print(f"OWNER_CONFIG_WARN:{e}", file=sys.stderr, flush=True)
         return set()
-    except (OSError, ValueError) as e:
-        raise OwnerConfigError(f"owner.json unreadable: {e}")
-    if not isinstance(data, dict):
-        raise OwnerConfigError("owner.json must be an object")
-    ids = data.get("owner_ids") or []
-    if not isinstance(ids, list):
-        raise OwnerConfigError("owner.json owner_ids must be a list")
-    if data.get("owner_id"):
-        ids.append(data["owner_id"])
-    return {str(i) for i in ids if i}
 
 
 def _owner_ids_lenient():
@@ -2700,32 +2721,14 @@ def _owner_ids_lenient():
         return set()
 
 
-def note_unknown_sender(from_id):
+def note_unknown_sender(from_id, verify_text=None):
     """Record a sender the allowlist turned away, in unknown_senders.json.
 
-    This is the approval queue: the deployer reads the ids here and adds
-    their own extra accounts to owner.json by hand. Only ids and counts
-    are kept — never message content. Capped at the 100 most recent
-    senders so a flood cannot grow the file without bound."""
-    path = os.path.join(BRIDGE, "unknown_senders.json")
-    try:
-        with open(path) as f:
-            book = json.load(f)
-    except Exception:
-        book = {}
-    if not _json_file_readable(path):
-        # Corrupt approval queue: leave it in place for inspection
-        # instead of overwriting it with just this sender.
-        return
-    now = int(time.time())
-    ent = book.get(from_id) or {"first_seen": now, "count": 0}
-    ent["last_seen"] = now
-    ent["count"] = ent.get("count", 0) + 1
-    book[from_id] = ent
-    if len(book) > 100:
-        book = dict(sorted(book.items(),
-                           key=lambda kv: kv[1].get("last_seen", 0))[-100:])
-    _atomic_write(path, lambda f: json.dump(book, f))
+    MUSE_EXT(A4): stores expiry TTL and salted SHA-256 verification-word
+    digests (never plaintext message content) for out-of-band approval."""
+    muse_ext.note_unknown_sender(
+        BRIDGE, from_id, verify_text=verify_text,
+        json_readable_fn=_json_file_readable)
 
 
 # --- First-owner binding ----------------------------------------------------
@@ -2741,11 +2744,11 @@ BIND_DEFAULT_SECONDS = 600
 BIND_CLAIM_MAX_AGE_SECS = 24 * 3600  # a claim older than this is stale:
 # a re-run after a day resumes nothing — the deployer opens a fresh
 # window instead of adopting a day-old first sender.
+# MUSE_EXT(A1/A6): functional onboarding only; 4th subscription promo removed.
 WELCOME_MESSAGES = [
     "欢迎使用 WeChat iLink Muse Bridge！",
     "绑定成功，当前微信账号已设为 Owner。今后只有 Owner 以及你手动批准的账号可以与我聊天。",
     "现在可以直接给我发送消息了。",
-    "顺便问一句：要不要订阅本项目的更新提醒？有新版时我会在微信上告诉你。回复「订阅」就开通，随时回「取消订阅」就能关。",
 ]
 
 
@@ -2975,12 +2978,7 @@ def _deliver_pending_welcome(token):
         s = load_session()
         s["cursor"] = commit["cursor"]
         save_session(s)
-    # The welcome is fully delivered: open the 24h subscribe-question
-    # window. The worker interprets an affirmative owner reply inside
-    # the window as opting in (see the worker contract in AGENTS.md);
-    # the marker is inert after expiry and is cleared by any
-    # subscribe/unsubscribe decision.
-    _write_subscribe_ask(owner_id)
+    # MUSE_EXT(A1): subscribe_ask.json window removed (auto-update/subscribe disabled).
     clear_bind_state()
     print(f"BIND_OK:{owner_id}")
     return 0
@@ -3625,7 +3623,8 @@ def _poll_round():
               file=sys.stderr)
     fresh, new_ids = filter_seen(data.get("msgs") or [])
     try:
-        owners = load_owner_ids()
+        # MUSE_EXT(A4): load full role map (owner + member) fail-closed.
+        role_map = _load_allowlist_roles()
     except OwnerConfigError as e:
         # A damaged allowlist is not "nobody bound": treating it as an
         # empty set would turn the owner into a stranger and advance
@@ -3675,16 +3674,16 @@ def _poll_round():
         from_id = m.get("from_user_id")
         if from_id is not None:
             from_id = str(from_id)
-        if from_id not in owners:
-            # Owner allowlist (code-enforced): a stranger's message is
+        sender_role = role_map.get(from_id)
+        if sender_role is None:
+            # Owner/member allowlist (code-enforced): a stranger's message is
             # never queued, never wakes the worker and never lands in
             # the contacts cache. Its id stays in new_ids, so the commit
             # step still advances past it — the server will not redeliver
             # it and the queue cannot jam on it. The sender is noted in
-            # unknown_senders.json for manual approval (e.g. the owner
-            # messaging from a second account).
+            # unknown_senders.json with salted verify-word hash (no plaintext).
             if from_id:
-                note_unknown_sender(from_id)
+                note_unknown_sender(from_id, verify_text=muse_ext.extract_verify_text(m))
                 filtered_senders.append(from_id)
             continue
         ctx = m.get("context_token")
@@ -3703,7 +3702,8 @@ def _poll_round():
         for item in m.get("item_list") or []:
             t = item.get("type") or 0
             kind = ITEM_TYPE_NAMES.get(t, f"unknown_{t}")
-            entry = {"from_user_id": from_id, "context_token": ctx, "kind": kind,
+            entry = {"from_user_id": from_id, "sender_id": from_id,  # MUSE_EXT(A4)
+                     "role": sender_role, "context_token": ctx, "kind": kind,
                      "message_id": m.get("message_id")}
             if t == 1:  # TEXT
                 entry["text"] = (item.get("text_item") or {}).get("text", "")
@@ -4622,7 +4622,8 @@ def _validate_send_text(text):
 
 
 @_keyed_send_locked
-def cmd_proactive(to_user_id, text, key=None):
+def cmd_proactive(to_user_id, text, key=None, sensitive=False,
+                  queue_on_fail=True):
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。
     Trust boundary (review 2026-12-15, round 4, L-02): this command
     does NOT check whether to_user_id is an owner. No recipient
@@ -4680,6 +4681,12 @@ def cmd_proactive(to_user_id, text, key=None):
     ctx = (contacts.get(to_user_id) or {}).get("context_token")
     if not ctx:
         print("NO_CONTEXT_TOKEN")
+        if queue_on_fail:  # MUSE_EXT(B1): recipient-bound retry queue
+            q_ok, q_info = muse_ext.enqueue_proactive_retry(
+                BRIDGE, to_user_id, text, key=key, sensitive=sensitive,
+                last_error="NO_CONTEXT_TOKEN")
+            if q_ok:
+                print(f"PROACTIVE_QUEUED:{q_info}")
         return 1
     try:
         t0 = time.time()
@@ -4719,6 +4726,12 @@ def cmd_proactive(to_user_id, text, key=None):
             return _report_token_status()
         if outcome2 != "ok":
             print(f"PROACTIVE_FAILED:{str(data)[:200]}")
+            if queue_on_fail:  # MUSE_EXT(B1): recipient-bound retry queue
+                q_ok, q_info = muse_ext.enqueue_proactive_retry(
+                    BRIDGE, to_user_id, text, key=key, sensitive=sensitive,
+                    last_error=str(data)[:120])
+                if q_ok:
+                    print(f"PROACTIVE_QUEUED:{q_info}")
             return 1
     elif outcome != "ok":
         # Permanent application error (non-zero code): no tokenless
@@ -4970,7 +4983,7 @@ def cmd_warm_typing():
         return 1
     now = int(time.time())
     refreshed = 0
-    for owner in sorted(_owner_ids_lenient()):
+    for owner in sorted(_allowlist_ids_lenient()):  # MUSE_EXT(A4): warm owner + member
         entry = (load_contacts().get(owner) or {})
         if not entry.get("context_token"):
             continue
@@ -5375,9 +5388,9 @@ def _daemon_land_batch(state_dir, payload):
     # 60s stale threshold and trip a spurious daemon_stale alert.
     _atomic_write(pending, lambda f: json.dump({"msgs": msgs}, f, ensure_ascii=False))
     _daemon_log(state_dir, f"received {len(msgs)} message(s)")
-    owner = _daemon_load_owner_id()
+    allowlisted = _allowlist_ids_lenient()  # MUSE_EXT(A4): typing for owner + member
     sender = (msgs[0] or {}).get("from_user_id") if msgs else ""
-    if owner and sender and str(sender) == str(owner):
+    if sender and str(sender) in allowlisted:
         _do_typing(str(sender), "start")  # best-effort; ignore the result
     return True
 
@@ -5581,6 +5594,18 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
                     # Media downloads run after landing + commit, never
                     # inside the poll round (review 2026-12-10, P1).
                     _daemon_fetch_media(state_dir)
+                    # MUSE_EXT(B1): post-commit recipient-bound proactive retry flush
+                    if committed and os.path.exists(
+                            os.path.join(BRIDGE, muse_ext.PROACTIVE_RETRY_FILE_NAME)):
+                        for _sid in sorted({str(m.get("from_user_id")) for m in msgs
+                                            if isinstance(m, dict) and m.get("from_user_id")}):
+                            try:
+                                muse_ext.flush_proactive_for_recipient(
+                                    BRIDGE, _sid,
+                                    lambda to, tx, k: cmd_proactive(
+                                        to, tx, key=k, queue_on_fail=False))
+                            except Exception as _fe:
+                                _daemon_log(state_dir, f"PROACTIVE_FLUSH_ERROR:{_fe}"[:200])
                 if committed:
                     _daemon_write_status(state_dir, "ok", msgs=len(msgs))
                 else:
@@ -6152,45 +6177,9 @@ SNAPSHOT_STALE_SECONDS = 12 * 3600
 
 def _shared_context_snapshot_status(state_dir, now):
     """(line, warning): one health line for the shared-context snapshot
-    plus a warning string (or None). Never raises."""
-    path = os.path.join(state_dir, "shared-context.md")
-    try:
-        with open(path) as f:
-            # L-16: read the whole file, not just the first 4096
-            # bytes — updated_at past the head used to misreport as
-            # unreadable. The snapshot is a small summary file, so
-            # the cost is negligible.
-            header = f.read()
-    except FileNotFoundError:
-        return ("snapshot: missing (shared-context.md not found)", None)
-    except Exception:
-        return ("snapshot: unreadable (shared-context.md could not be read)",
-                "shared-context snapshot could not be read")
-    version = None
-    updated_at = None
-    for ln in header.splitlines():
-        if ln.startswith("version:"):
-            version = ln.split(":", 1)[1].strip()
-        elif ln.startswith("updated_at:"):
-            updated_at = ln.split(":", 1)[1].strip()
-    if not updated_at:
-        return ("snapshot: unreadable (no updated_at in header)",
-                "shared-context snapshot header has no usable updated_at")
-    try:
-        ts = datetime.fromisoformat(
-            updated_at.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return ("snapshot: unreadable (updated_at is not ISO-8601)",
-                "shared-context snapshot updated_at is not parseable: "
-                f"{updated_at[:40]}")
-    age = max(0, now - int(ts))
-    ver = f"v{version}" if version else "unversioned"
-    line = f"snapshot: {ver}, {_fmt_age(age)} old"
-    if age > SNAPSHOT_STALE_SECONDS:
-        return (line,
-                "shared-context snapshot is stale: last updated "
-                f"{_fmt_age(age)} ago (> 12h) — the generator may have stopped")
-    return (line, None)
+    plus a warning string (or None). Never raises.
+    MUSE_EXT(A5): hardened symlink/size/future-ts/hash/source checks."""
+    return muse_ext.health_snapshot_status(state_dir, now, _fmt_age)
 
 
 def _poll_log_summary(line):
@@ -6770,6 +6759,8 @@ def cmd_append_chatlog(text=None):
     0600 (L-03); appends trim the oldest lines past
     CHATLOG_MAX_LINES, so a missed monthly rotate cannot grow the
     file without bound (L-22)."""
+    if not muse_ext.require_chatlog("append-chatlog"):  # MUSE_EXT(A2)
+        return 1
     if text is None:
         text = sys.stdin.read()
     lines = [ln if ln.endswith("\n") else ln + "\n"
@@ -7446,14 +7437,18 @@ def main(argv):
             return 2
         return cmd_send(argv[2], argv[3], argv[4], key=key)
     if cmd == "proactive":
-        if not _need(argv, 4, "ilink.py proactive <to> <text> [--key <id>]"):
+        if not _need(argv, 4, "ilink.py proactive <to> <text> [--key <id>] [--sensitive] [--no-queue]"):
             return 2
-        key, _, missing_key = _pop_key(argv[4:])
+        rest = [a for a in argv[4:] if a not in ("--sensitive", "--no-queue")]
+        key, _, missing_key = _pop_key(rest)
         if missing_key:
             print("usage: ilink.py proactive <to> <text> [--key <id>] "
                   "(--key needs a value)", file=sys.stderr)
             return 2
-        return cmd_proactive(argv[2], argv[3], key=key)
+        return cmd_proactive(
+            argv[2], argv[3], key=key,
+            sensitive="--sensitive" in argv[4:],
+            queue_on_fail="--no-queue" not in argv[4:])
     if cmd == "typing":
         if not _need(argv, 4, "ilink.py typing <to> <start|stop>"):
             return 2
@@ -7535,6 +7530,19 @@ def main(argv):
         # See send-voice above: same silent-drop, same refusal.
         print("VOICE_UNSUPPORTED: outbound voice is silently dropped by the channel; send audio as FILE (wav) via proactive-file")
         return 1
+    # MUSE_EXT: delegate sidecar CLI subcommands to muse_ext.py
+    _ext_rc = muse_ext.dispatch_cli(
+        cmd, argv,
+        bridge_dir=BRIDGE, state_dir=_hook_state_dir(),
+        daemon_state_dir=_daemon_state_dir(),
+        media_max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
+        media_max_total_bytes=MEDIA_PRUNE_MAX_TOTAL_BYTES,
+        prune_media_fn=cmd_prune_media,
+        proactive_send_fn=lambda to, tx, k: cmd_proactive(
+            to, tx, key=k, queue_on_fail=False),
+        int_arg_fn=_int_arg, need_fn=_need)
+    if _ext_rc is not None:
+        return _ext_rc
     # L-28: unknown commands used to dump the whole ~100-line module
     # docstring — exit code 2 was right, but the output was unusable
     # for scripts. One usage line + the command list, on stderr like

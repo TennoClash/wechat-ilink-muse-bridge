@@ -214,18 +214,42 @@ flush_commit_pending() {
 }
 
 # 热态守候：worker 回复后不退出、由 ilink-warm-wait.sh 维护 ilink-warm.json
-# 标记（心跳 + 总时长上限）。心跳新鲜（<=45s）且未过总上限时，说明已有一个
-# 上下文就绪的 worker 在盯着队列——本脚本只管落盘/点亮输入，不再重复 wake；
-# 标记过期即视为 worker 已死，自动恢复正常 wake（自愈）。
+# 标记（心跳 + 总时长上限 + 可选 role）。心跳新鲜（<=45s）且未过总上限，
+# 且当前 pending 批次未发生角色切换时，说明已有一个上下文就绪且角色匹配的
+# worker 在盯着队列——本脚本只管落盘/点亮输入，不再重复 wake；标记过期或
+# 发生角色切换（如 owner -> member）时必须冷启新 worker，防止跨角色上下文串味。
 warm_alive() {
   [ -f "$WARM" ] || return 1
-  local hb until_n now2
+  local hb until_n now2 wrole p_roles
   now2=$(date +%s)
   hb=$(jq -r '.heartbeat // 0' "$WARM" 2>/dev/null || echo 0)
   until_n=$(jq -r '.until // 0' "$WARM" 2>/dev/null || echo 0)
+  wrole=$(jq -r '.role // empty' "$WARM" 2>/dev/null || true)
   case "$hb" in ''|*[!0-9]*) return 1 ;; esac
   case "$until_n" in ''|*[!0-9]*) return 1 ;; esac
-  [ $((now2 - hb)) -le 45 ] && [ "$until_n" -gt "$now2" ]
+  if ! { [ $((now2 - hb)) -le 45 ] && [ "$until_n" -gt "$now2" ]; }; then
+    return 1
+  fi
+  if [ -n "$wrole" ] && [ -s "$PENDING" ]; then
+    p_roles=$(jq -r '[.msgs[]?.role // "unknown"] | unique | join(",")' "$PENDING" 2>/dev/null || echo "")
+    if [ -n "$p_roles" ] && [ "$p_roles" != "$wrole" ]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# MUSE_EXT(A4): 判断发信人是否在白名单内（owner_id / owner_ids / member_ids）
+is_allowlisted_sender() {
+  local sid=${1:-}
+  [ -n "$sid" ] || return 1
+  [ -f "$BRIDGE/owner.json" ] || return 1
+  jq -e --arg s "$sid" '
+    ((.owner_id // "") == $s)
+    or (((.owner_ids // []) | index($s)) != null)
+    or (((.member_ids // []) | index($s)) != null)
+    or ((.roles // {}) | has($s))
+  ' "$BRIDGE/owner.json" >/dev/null 2>&1
 }
 
 # Hybrid 告警同步：daemon 活着时，拉消息和 token/轮询状态都在 daemon
@@ -457,18 +481,7 @@ aset() {
   mv "$tmp" "$ALERT" 2>/dev/null || true
 }
 
-# 更新提醒：每小时最多跑一次 version-check --notify（后台跑，不阻塞
-# 消息处理；未订阅时它只打印 NO_SUBSCRIBERS，不发任何消息）
-vc_last=$(astate vc_last)
-case "$vc_last" in ''|*[!0-9]*) vc_last=0 ;; esac
-if [ "$vc_last" -eq 0 ] || [ $((NOW - vc_last)) -ge 3600 ]; then
-  aset vc_last "$NOW"
-  if [ "$DRY" != "1" ]; then
-    (python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" version-check --notify >/dev/null 2>&1 &) || true
-  else
-    silent "dry-run: would run version-check --notify"
-  fi
-fi
+# MUSE_EXT(A1): hourly version-check --notify block removed (manual diff upgrades only).
 
 # 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
 # 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
@@ -534,10 +547,9 @@ if [ -s "$PENDING" ]; then
   cnt=$(queue_count "$PENDING")
   if [ "$cnt" -gt 0 ] 2>/dev/null; then
     log "pending $cnt messages waiting"
-    # Leftover batches also light the typing indicator immediately (owner only)
-    owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
+    # Leftover batches also light the typing indicator immediately (owner + member)
     sender=$(jq -r '.msgs[0].from_user_id // empty' "$PENDING" 2>/dev/null || true)
-    if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
+    if is_allowlisted_sender "$sender"; then
       python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
     fi
     # 卡住告警：积压起点距今 >=10 分钟且距上次告警 >=1 小时，随 wake 带出
@@ -647,7 +659,7 @@ else
     else
       silent "owner config error, repeat alert throttled"
     fi
-  elif [[ "$out" == POLL_ERROR* ]] || ! printf '%s' "$out" | jq -e 'type == "object" and has("msgs")' >/dev/null 2>&1; then
+  elif [ -z "$out" ] || [[ "$out" == POLL_ERROR* ]] || ! printf '%s' "$out" | jq -e 'type == "object" and has("msgs")' >/dev/null 2>&1; then
     # POLL_ERROR，或 poll 进程硬崩溃（空输出/非法 JSON/缺 msgs 字段）。
     # 崩溃若不进本分支，会被误判成"没有新消息"、故障永远不告警。
     if [ "$DRY" != "1" ]; then
@@ -734,15 +746,20 @@ else
         printf '%s' "$out" | jq -c '{msgs}' > "$tmp"
         mv "$tmp" "$PENDING"
         log "received $cnt messages"
-        # Light the "typing..." indicator the moment the batch lands (owner
-        # only) instead of waiting for the worker agent to boot — the worker's
-        # own typing start then just acts as a keep-alive refresh.
-        owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
+        # Light the "typing..." indicator the moment the batch lands (owner + member)
         sender=$(printf '%s' "$out" | jq -r '.msgs[0].from_user_id // empty' 2>/dev/null || true)
-        if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
+        if is_allowlisted_sender "$sender"; then
           python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
         fi
         do_commit
+        # MUSE_EXT(B1): post-commit recipient-bound proactive retry flush (only for
+        # senders whose context_token was just refreshed in this batch).
+        if [ -f "$BRIDGE/proactive_retry_queue.json" ]; then
+          while IFS= read -r _fl_sid; do
+            [ -n "$_fl_sid" ] || continue
+            python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" flush-proactive "$_fl_sid" >>"$POLLLOG" 2>&1 || true
+          done < <(printf '%s' "$out" | jq -r '[.msgs[]?.from_user_id // empty] | unique | .[]' 2>/dev/null || true)
+        fi
         # Media downloads run after landing + commit, never inside poll
         # (review 2026-12-10, P1): fetch-media patches the batch in
         # place (pending -> ready/failed) so the worker never sees an
