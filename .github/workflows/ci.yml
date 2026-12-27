@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, muse-hardened]
   pull_request:
 
 jobs:
@@ -17,9 +17,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install the one test-only dependency (AES for media tests)
-        run: pip install cryptography
-      - name: Byte-compile the client and daemon
-        run: python -m py_compile ilink.py daemon.py
-      - name: Run the test suite
+      - name: Install test dependencies (cryptography + jq)
+        run: |
+          pip install cryptography
+          command -v jq >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y jq)
+      - name: Byte-compile Python modules and syntax-check hook scripts
+        run: |
+          python -m py_compile ilink.py muse_ext.py daemon.py port_from_repo.py
+          for s in examples/muse-hook/*.sh; do bash -n "$s"; done
+      - name: Run the full test suite (upstream + Muse hardened invariants)
         run: python -m unittest discover -s tests -v

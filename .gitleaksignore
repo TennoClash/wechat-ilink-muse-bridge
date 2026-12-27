@@ -1,0 +1,14 @@
+# Synthetic test fixtures allowlist for gitleaks (Acceptance Criterion #9)
+# Every entry below is a verified non-secret synthetic test fixture (no real accounts, tokens, or keys).
+
+# Upstream synthetic AES-128 test vector: base64(bytes(range(16))) = "AAECAwQFBgcICQoLDA0ODw=="
+tests/test_http_range.py:generic-api-key:129
+5315caa48aae911e23c0d1d200ea69618f7123e2:tests/test_http_range.py:generic-api-key:129
+tests/test_media_deferred.py:generic-api-key:45
+5315caa48aae911e23c0d1d200ea69618f7123e2:tests/test_media_deferred.py:generic-api-key:45
+tests/test_media_deferred.py:generic-api-key:49
+5315caa48aae911e23c0d1d200ea69618f7123e2:tests/test_media_deferred.py:generic-api-key:49
+tests/test_media_deferred.py:generic-api-key:53
+5315caa48aae911e23c0d1d200ea69618f7123e2:tests/test_media_deferred.py:generic-api-key:53
+tests/test_hybrid_daemon.py:generic-api-key:169
+5315caa48aae911e23c0d1d200ea69618f7123e2:tests/test_hybrid_daemon.py:generic-api-key:169
