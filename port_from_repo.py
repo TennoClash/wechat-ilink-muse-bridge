@@ -33,6 +33,7 @@ import sys
 import time
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ilink.py")
+REPO_EXT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "muse_ext.py")
 
 REPO_BRIDGE_BLOCK = (
     'BRIDGE = os.environ.get(\n'
@@ -118,6 +119,7 @@ def port(target_dir):
     success, 1 on failure (the previous file is restored from the
     backup taken at the start)."""
     prod = os.path.join(target_dir, "ilink.py")
+    prod_ext = os.path.join(target_dir, "muse_ext.py")
     prod_bridge_line = _prod_bridge_line(target_dir)
     prod_bridge_comment = _prod_bridge_comment()
     text = _read_file(REPO)
@@ -127,6 +129,15 @@ def port(target_dir):
     backup = prod + f".bak-{stamp}-port"
     shutil.copy2(prod, backup)
     print(f"backup: {backup}")
+    backup_ext = None
+    if os.path.exists(REPO_EXT):
+        if os.path.exists(prod_ext):
+            backup_ext = prod_ext + f".bak-{stamp}-port"
+            shutil.copy2(prod_ext, backup_ext)
+            print(f"backup: {backup_ext}")
+        shutil.copy2(REPO_EXT, prod_ext)
+        py_compile.compile(prod_ext, doraise=True)
+        print("muse_ext.py py_compile OK")
     assert text.count(REPO_BRIDGE_COMMENT) == 1, (
         "repo BRIDGE comment changed; update this script, do not port blind")
     text = text.replace(REPO_BRIDGE_BLOCK, prod_bridge_line)
@@ -142,6 +153,8 @@ def port(target_dir):
         print("consistency check FAILED: repo and production differ "
               "outside the BRIDGE block; restoring backup")
         shutil.copy2(backup, prod)
+        if backup_ext:
+            shutil.copy2(backup_ext, prod_ext)
         return 1
     print("consistency check OK (identical apart from BRIDGE)")
     out = subprocess.run([sys.executable, prod, "health"],
@@ -150,8 +163,12 @@ def port(target_dir):
     if "BAD" in out.stdout or out.returncode != 0:
         print("health gate FAILED, restoring backup")
         shutil.copy2(backup, prod)
+        if backup_ext:
+            shutil.copy2(backup_ext, prod_ext)
         return 1
     pruned = _prune_backups(prod)
+    if backup_ext:
+        _prune_backups(prod_ext)
     if pruned:
         print(f"pruned {pruned} old backup(s), "
               f"keeping newest {PORT_BACKUP_KEEP}")
