@@ -361,6 +361,14 @@ class UpdateToReviewTest(Review29Test):
 
     def setUp(self):
         super().setUp()
+        # MUSE_EXT(A1): opt in explicitly for preserved update-to tests.
+        prev_upd = os.environ.get("ILINK_ENABLE_AUTO_UPDATE")
+        os.environ["ILINK_ENABLE_AUTO_UPDATE"] = "1"
+        self.addCleanup(
+            lambda: os.environ.pop("ILINK_ENABLE_AUTO_UPDATE", None)
+            if prev_upd is None
+            else os.environ.__setitem__("ILINK_ENABLE_AUTO_UPDATE", prev_upd)
+        )
         self._old_version = ilink.VERSION
         ilink.VERSION = "1.2.0"
         self.addCleanup(setattr, ilink, "VERSION", self._old_version)

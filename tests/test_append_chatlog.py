@@ -42,6 +42,16 @@ _pin_paths()
 
 class AppendChatlogTests(unittest.TestCase):
     def setUp(self):
+        # MUSE_EXT(A2): opt in explicitly so existing chatlog lock/concurrency
+        # tests keep covering the enabled write path (default-OFF is tested in
+        # test_muse_hardening.py).
+        prev_chatlog = os.environ.get("ILINK_CHATLOG")
+        os.environ["ILINK_CHATLOG"] = "1"
+        self.addCleanup(
+            lambda: os.environ.pop("ILINK_CHATLOG", None)
+            if prev_chatlog is None
+            else os.environ.__setitem__("ILINK_CHATLOG", prev_chatlog)
+        )
         _pin_paths()
         for name in os.listdir(DATA_DIR):
             path = os.path.join(DATA_DIR, name)

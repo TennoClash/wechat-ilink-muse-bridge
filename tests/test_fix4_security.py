@@ -337,6 +337,14 @@ class UpdateHookHashTest(unittest.TestCase):
     NEW_SH = "#!/usr/bin/env bash\necho new\n"
 
     def setUp(self):
+        # MUSE_EXT(A1): opt in explicitly for preserved update-to hash tests.
+        prev_upd = os.environ.get("ILINK_ENABLE_AUTO_UPDATE")
+        os.environ["ILINK_ENABLE_AUTO_UPDATE"] = "1"
+        self.addCleanup(
+            lambda: os.environ.pop("ILINK_ENABLE_AUTO_UPDATE", None)
+            if prev_upd is None
+            else os.environ.__setitem__("ILINK_ENABLE_AUTO_UPDATE", prev_upd)
+        )
         self.dir = tempfile.mkdtemp(prefix="ilink-fix4sec-update-")
         ilink.BRIDGE = DATA_DIR
         ilink.VERSION = "1.2.0"

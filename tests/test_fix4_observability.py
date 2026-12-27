@@ -217,6 +217,14 @@ class VersionNotifyFix4Test(Fix4TestBase):
 
     def setUp(self):
         super().setUp()
+        # MUSE_EXT(A1): opt in explicitly for preserved subscribe/notify tests.
+        prev_upd = os.environ.get("ILINK_ENABLE_AUTO_UPDATE")
+        os.environ["ILINK_ENABLE_AUTO_UPDATE"] = "1"
+        self.addCleanup(
+            lambda: os.environ.pop("ILINK_ENABLE_AUTO_UPDATE", None)
+            if prev_upd is None
+            else os.environ.__setitem__("ILINK_ENABLE_AUTO_UPDATE", prev_upd)
+        )
         _write_json(os.path.join(DATA_DIR, "contacts.json"),
                     {"o1": {"context_token": "ctx"},
                      "o2": {"context_token": "ctx"}})
@@ -565,6 +573,17 @@ class ChatlogFix4Test(Fix4TestBase):
     """L-03 (chatlog.md created 0600), L-14 (rotate via _atomic_write,
     archives 0600, no tmp leftovers), L-22 (append trims past the
     5000-line cap)."""
+
+    def setUp(self):
+        super().setUp()
+        # MUSE_EXT(A2): opt in explicitly for enabled chatlog mode tests.
+        prev_chatlog = os.environ.get("ILINK_CHATLOG")
+        os.environ["ILINK_CHATLOG"] = "1"
+        self.addCleanup(
+            lambda: os.environ.pop("ILINK_CHATLOG", None)
+            if prev_chatlog is None
+            else os.environ.__setitem__("ILINK_CHATLOG", prev_chatlog)
+        )
 
     def _chatlog_path(self):
         return os.path.join(DATA_DIR, "chatlog.md")

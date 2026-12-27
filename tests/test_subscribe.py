@@ -44,6 +44,15 @@ def run_cmd(fn, *args):
 
 class SubscribeTest(unittest.TestCase):
     def setUp(self):
+        # MUSE_EXT(A1): opt in explicitly so existing subscribe/unsubscribe
+        # behavior tests remain verified when explicitly enabled.
+        prev_upd = os.environ.get("ILINK_ENABLE_AUTO_UPDATE")
+        os.environ["ILINK_ENABLE_AUTO_UPDATE"] = "1"
+        self.addCleanup(
+            lambda: os.environ.pop("ILINK_ENABLE_AUTO_UPDATE", None)
+            if prev_upd is None
+            else os.environ.__setitem__("ILINK_ENABLE_AUTO_UPDATE", prev_upd)
+        )
         ilink.BRIDGE = DATA_DIR
         ilink.VERSION_NOTIFY_FILE = os.path.join(DATA_DIR, "version_notify.json")
         ilink.SUBSCRIBE_ASK_FILE = os.path.join(DATA_DIR, "subscribe_ask.json")
@@ -87,9 +96,12 @@ class SubscribeTest(unittest.TestCase):
         self.assertAlmostEqual(data["asked_at"], int(time.time()), delta=5)
 
     def test_welcome_includes_subscribe_question(self):
-        self.assertEqual(len(ilink.WELCOME_MESSAGES), 4)
-        self.assertIn("订阅", ilink.WELCOME_MESSAGES[3])
-        self.assertIn("取消订阅", ilink.WELCOME_MESSAGES[3])
+        # MUSE_EXT(A1/A6): 4th subscription promo bubble removed; welcome now
+        # carries only the 3 functional onboarding messages.
+        self.assertEqual(len(ilink.WELCOME_MESSAGES), 3)
+        joined = "\n".join(ilink.WELCOME_MESSAGES)
+        self.assertNotIn("订阅", joined)
+        self.assertNotIn("取消订阅", joined)
 
     def test_cli_dispatch(self):
         code, out = run_cmd(ilink.main, ["ilink.py", "subscribe", "o9"])

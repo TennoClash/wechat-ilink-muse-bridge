@@ -119,6 +119,14 @@ def _run(fn, *args, **kwargs):
 
 class Fix4UpdateTest(unittest.TestCase):
     def setUp(self):
+        # MUSE_EXT(A1): opt in explicitly for preserved update-to/offer tests.
+        prev_upd = os.environ.get("ILINK_ENABLE_AUTO_UPDATE")
+        os.environ["ILINK_ENABLE_AUTO_UPDATE"] = "1"
+        self.addCleanup(
+            lambda: os.environ.pop("ILINK_ENABLE_AUTO_UPDATE", None)
+            if prev_upd is None
+            else os.environ.__setitem__("ILINK_ENABLE_AUTO_UPDATE", prev_upd)
+        )
         ilink.BRIDGE = DATA_DIR
         ilink.VERSION = "1.2.0"
         ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
