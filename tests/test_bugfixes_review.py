@@ -11,6 +11,9 @@ Covers:
    _resolve_send_intent / _mark_send_ledger_sent.
 6. cmd_update_to single GitHub Release JSON fetch across all verified files.
 7. daemon.py handle_burst(--llm) typing start before llm_reply and stop in finally.
+8. Downlink-dead alert (issue #23): consecutive app_error streak in
+   _audit_send raises downlink_dead.json; ilink-watch.sh wakes on it
+   with the same throttle/recovery loop as ledger_corrupt.
 """
 import contextlib
 import hashlib
@@ -52,6 +55,8 @@ PATH_ATTRS = (
     "SEND_LEDGER_FILE",
     "SEND_LEDGER_LOCK_FILE",
     "LEDGER_CORRUPT_STATE_FILE",
+    "SEND_APP_ERROR_STREAK_FILE",
+    "DOWNLINK_DEAD_STATE_FILE",
     "DELIVERY_PENDING_FILE",
     "QUOTE_CACHE_FILE",
     "QUOTE_CACHE_LOCK_FILE",
@@ -464,6 +469,30 @@ class HookWatchBugfixShellTest(unittest.TestCase):
         self.assertIn("WAKE recovered", calls4)
         self.assertIn('"kind":"ledger_corrupt"', calls4)
 
+    def test_downlink_dead_alert_throttle_and_recovery(self):
+        dd = os.path.join(self.bridge, "downlink_dead.json")
+        with open(dd, "w") as f:
+            json.dump({"since": int(time.time()), "consecutive": 5}, f)
+        # First detection wakes immediately.
+        calls1 = self.run_hook()
+        self.assertIn("WAKE downlink_dead {}", calls1)
+        # Within 1h (throttled), must NOT block pending message wake.
+        self._write_pending(22)
+        calls2 = self.run_hook()
+        self.assertNotIn("WAKE downlink_dead", calls2)
+        self.assertIn("WAKE pending_wechat_messages", calls2)
+        # Removing downlink_dead while pending exists must NOT preempt pending wake.
+        os.remove(dd)
+        calls3 = self.run_hook()
+        self.assertIn("WAKE pending_wechat_messages", calls3)
+        self.assertNotIn("WAKE recovered", calls3)
+        # Valid empty {"msgs": []} pending must NOT block downlink_dead recovery.
+        with open(os.path.join(self.state, "ilink-pending.json"), "w") as f:
+            json.dump({"msgs": []}, f)
+        calls4 = self.run_hook()
+        self.assertIn("WAKE recovered", calls4)
+        self.assertIn('"kind":"downlink_dead"', calls4)
+
 
 class WarmTypingBlindSpotTest(unittest.TestCase):
     def setUp(self):
@@ -562,6 +591,93 @@ class LedgerCorruptAutoClearTest(unittest.TestCase):
         with self.assertRaises(ilink.LedgerCorrupt):
             ilink._resolve_send_intent("k3", to="u1", kind="text", text_hash="h3")
         self.assertTrue(os.path.exists(ilink.LEDGER_CORRUPT_STATE_FILE))
+
+
+class SendAppErrorStreakTest(unittest.TestCase):
+    """Consecutive app_error alert (issue #23): five app_error audit
+    rows in a row raise the downlink-dead marker the hook watches;
+    one ok resets the streak and clears the marker."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ilink-bf-streak-")
+        self.saved_paths = {a: getattr(ilink, a) for a in PATH_ATTRS}
+        ilink.BRIDGE = self.dir
+        ilink.SEND_AUDIT_FILE = os.path.join(self.dir, "send_audit.jsonl")
+        ilink.SEND_APP_ERROR_STREAK_FILE = os.path.join(
+            self.dir, "send_app_error_streak.json")
+        ilink.DOWNLINK_DEAD_STATE_FILE = os.path.join(
+            self.dir, "downlink_dead.json")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def tearDown(self):
+        for a, v in self.saved_paths.items():
+            setattr(ilink, a, v)
+
+    def _audit(self, result):
+        ilink._audit_send("send", "u1", "c1", result)
+
+    def _streak(self):
+        if not os.path.exists(ilink.SEND_APP_ERROR_STREAK_FILE):
+            return None
+        with open(ilink.SEND_APP_ERROR_STREAK_FILE) as f:
+            return json.load(f)
+
+    def _marker(self):
+        if not os.path.exists(ilink.DOWNLINK_DEAD_STATE_FILE):
+            return None
+        with open(ilink.DOWNLINK_DEAD_STATE_FILE) as f:
+            return json.load(f)
+
+    def test_below_threshold_no_marker(self):
+        for _ in range(4):
+            self._audit("app_error")
+        self.assertEqual(self._streak()["consecutive"], 4)
+        self.assertIsNone(self._marker())
+
+    def test_five_consecutive_app_errors_raise_marker(self):
+        self.assertEqual(ilink.SEND_APP_ERROR_ALERT_THRESHOLD, 5)
+        for _ in range(5):
+            self._audit("app_error")
+        self.assertEqual(self._streak()["consecutive"], 5)
+        marker = self._marker()
+        self.assertIsNotNone(marker)
+        self.assertEqual(marker["consecutive"], 5)
+        self.assertIn("since", marker)
+
+    def test_ok_in_the_middle_prevents_alert(self):
+        for _ in range(4):
+            self._audit("app_error")
+        self._audit("ok")
+        for _ in range(4):
+            self._audit("app_error")
+        self.assertEqual(self._streak()["consecutive"], 4)
+        self.assertIsNone(self._marker())
+
+    def test_ok_resets_streak_and_clears_marker(self):
+        for _ in range(5):
+            self._audit("app_error")
+        self.assertIsNotNone(self._marker())
+        self._audit("ok")
+        self.assertIsNone(self._streak())
+        self.assertIsNone(self._marker())
+
+    def test_alert_fires_only_once(self):
+        for _ in range(5):
+            self._audit("app_error")
+        since = self._marker()["since"]
+        for _ in range(2):
+            self._audit("app_error")
+        self.assertEqual(self._streak()["consecutive"], 7)
+        self.assertEqual(self._marker()["since"], since)
+
+    def test_other_results_do_not_move_streak(self):
+        for result in ("refused", "ledger_error", "exception",
+                       "token_expired", "pending_evicted"):
+            self._audit(result)
+        self.assertIsNone(self._streak())
+        self.assertIsNone(self._marker())
+        self._audit("app_error")
+        self.assertEqual(self._streak()["consecutive"], 1)
 
 
 class UpdateToSingleReleaseFetchTest(unittest.TestCase):

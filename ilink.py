@@ -120,6 +120,9 @@ SEND_LEDGER_INTENT_TTL = 7 * 86400  # unconfirmed intent entries are kept 7 days
 SEND_LEDGER_SENT_TTL = 30 * 86400  # confirmed sent entries are kept 30 days: a late retry of the same key must still see SEND_ALREADY_SENT instead of re-sending
 SEND_LEDGER_UNKNOWN_TTL = 30 * 86400  # 'unknown' entries (sent but never confirmed, or an expired intent whose client_id was reused) are kept 30 days, aligned with sent: inside the window a retry reuses the client_id, past it a fresh one is issued like an expired sent entry (review 2026-12-15, round 4, H-06)
 LEDGER_CORRUPT_STATE_FILE = os.path.join(BRIDGE, "ledger_corrupt.json")  # health writes this status bit while the send ledger is corrupt, so the hook/keeper alert chain can see it without parsing health output (round 4, M-13); removed once the ledger loads cleanly again
+SEND_APP_ERROR_STREAK_FILE = os.path.join(BRIDGE, "send_app_error_streak.json")  # consecutive app_error audit rows across send invocations (each ilink.py send is its own process); written by _audit_send, never a correctness gate for sending
+DOWNLINK_DEAD_STATE_FILE = os.path.join(BRIDGE, "downlink_dead.json")  # alert marker the hook watches while consecutive app_error is at threshold — same shape as LEDGER_CORRUPT_STATE_FILE (issue #23); removed on the next ok
+SEND_APP_ERROR_ALERT_THRESHOLD = 5  # consecutive app_error rows before the downlink is treated as dead and the owner is alerted once
 DELIVERY_PENDING_FILE = os.path.join(BRIDGE, "delivery_pending.json")  # message_id -> {to, client_id, at, kind}: sent, echo not yet seen
 DELIVERY_PENDING_LOCK_FILE = os.path.join(BRIDGE, "delivery_pending.lock")  # inter-process lock for delivery_pending read-modify-write (round 4, M-12)
 DELIVERY_ECHO_TIMEOUT = 120  # seconds without an echo before a sent message is reported no_echo
@@ -2086,6 +2089,14 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
         print("UPDATE_FAILED:verify:version_mismatch")
         return 1
     release_meta = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+    if release_meta is None:
+        # The release metadata could not be fetched at all (network
+        # down, proxy missing, API rate-limited): say so instead of
+        # hash_missing, which means "fetched the notes but they carry
+        # no hash". Conflating the two sent #29 down the wrong path
+        # (the notes did publish a hash; the fetch had failed).
+        print("UPDATE_FAILED:verify:release_fetch_failed")
+        return 1
     published_hash = _release_ilink_sha256(head, release=release_meta)
     if not published_hash:
         # Mandatory since round 3: a release that does not publish a
@@ -2892,18 +2903,29 @@ def _release_bind_lock(lock):
 
 def _send_welcome_segment(to_user_id, context_token, text, token, client_id):
     """Send one welcome bubble. Network failures retry once with the SAME
-    client_id (same rule as cmd_send); application failures do not retry."""
+    client_id (same rule as cmd_send); application failures do not retry.
+    Every attempt is audited like any other send (issue #23: the welcome
+    path used to leave no audit row, so a failed bubble was invisible —
+    the reporter could only see BIND_WELCOME_FAILED with no detail).
+    Network exceptions are audited per attempt, like
+    _send_with_network_retry does for the four send commands."""
     for attempt in (1, 2):
         try:
+            t0 = time.time()
             data = _send_raw(to_user_id, context_token, text, token,
                              client_id=client_id)
         except Exception as e:
+            _audit_send("send", to_user_id, client_id, "exception",
+                        error=type(e).__name__, attempt=attempt)
             if attempt == 1:
                 time.sleep(1)
                 continue
             print(f"BIND_SEND_ERROR:{e}", file=sys.stderr, flush=True)
             return False, None
         outcome = _classify_send_response(data, require_message_id=True)
+        _audit_send("send", to_user_id, client_id, outcome,
+                    elapsed_ms=int((time.time() - t0) * 1000),
+                    attempt=attempt)
         if outcome == "ok":
             # The server accepted the bubble: clear the stale marker
             # here (round 4, L-07) — the caller must not have to.
@@ -3964,6 +3986,12 @@ def _audit_send(direction, to_user_id, client_id, result, error=None,
             os.chmod(SEND_AUDIT_FILE, 0o600)
         except Exception:
             pass
+        # Consecutive app_error tracking (issue #23): updated here so
+        # every send path (send/proactive/media/welcome) feeds the
+        # same streak without each caller wiring it up. Placed before
+        # the trim below because the trim's early return on a read
+        # failure must not skip the streak update.
+        _note_send_outcome(result)
         # Trim race (round 4, L-06): this read-then-rewrite trim runs
         # without a lock, so concurrent writers can lose each other's
         # rows. That is accepted and documented: the audit log is
@@ -4264,6 +4292,75 @@ def _clear_ledger_corrupt():
     try:
         os.remove(LEDGER_CORRUPT_STATE_FILE)
     except OSError:
+        pass
+
+
+def _load_app_error_streak():
+    """Consecutive app_error count from the streak file. Fail-open
+    like _load_delivery_pending: a damaged file reads as 0 instead of
+    aborting a send — a lost count only delays the alert."""
+    try:
+        with open(SEND_APP_ERROR_STREAK_FILE) as f:
+            data = json.load(f)
+        n = int(data.get("consecutive", 0)) if isinstance(data, dict) else 0
+        return max(0, n)
+    except (FileNotFoundError, ValueError, OSError, TypeError):
+        return 0
+
+
+def _note_downlink_dead(consecutive):
+    """Set the downlink-dead alert marker (issue #23): the hook's
+    alert chain watches this file, same shape as
+    _note_ledger_corrupt. Only written when the marker does not
+    already exist, so `since` stays the first time the threshold
+    was reached. Best-effort."""
+    try:
+        if not os.path.exists(DOWNLINK_DEAD_STATE_FILE):
+            _atomic_write(DOWNLINK_DEAD_STATE_FILE,
+                          lambda f: json.dump(
+                              {"since": int(time.time()),
+                               "consecutive": consecutive}, f))
+    except Exception:
+        pass
+
+
+def _clear_downlink_dead():
+    """Clear the downlink-dead alert marker once a send succeeds
+    again (issue #23). Best-effort."""
+    try:
+        os.remove(DOWNLINK_DEAD_STATE_FILE)
+    except OSError:
+        pass
+
+
+def _note_send_outcome(result):
+    """Track consecutive app_error audit rows across send invocations
+    (issue #23: two reporters hit ret=0 silent drops and the bridge
+    only logged one app_error row per failed send, so the owner never
+    learned the downlink was dead). Counts audit rows, not logical
+    sends: a proactive send that fails twice (attempt 1 + tokenless
+    attempt 2) counts twice. Only app_error increments and ok resets;
+    every other result (refused, ledger_error, exception,
+    token_expired, ...) leaves the streak alone. At the threshold the
+    downlink-dead marker is set once; further failures do not
+    re-write it, and the next ok clears both the streak and the
+    marker, so the alert can fire again on a fresh streak.
+    Best-effort and never raises: a tracking failure must not change
+    the outcome of the send itself."""
+    if result not in ("app_error", "ok"):
+        return
+    try:
+        if result == "ok":
+            if os.path.exists(SEND_APP_ERROR_STREAK_FILE):
+                os.remove(SEND_APP_ERROR_STREAK_FILE)
+            _clear_downlink_dead()
+            return
+        streak = _load_app_error_streak() + 1
+        _atomic_write(SEND_APP_ERROR_STREAK_FILE,
+                      lambda f: json.dump({"consecutive": streak}, f))
+        if streak >= SEND_APP_ERROR_ALERT_THRESHOLD:
+            _note_downlink_dead(streak)
+    except Exception:
         pass
 
 

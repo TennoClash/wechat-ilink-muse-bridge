@@ -129,6 +129,7 @@ RESCAN=$BRIDGE/rescan_notified
 POLLLOG=$BRIDGE/poll.log
 ALERT=$BRIDGE/alert-state.json
 LEDGER_CORRUPT=$BRIDGE/ledger_corrupt.json
+DOWNLINK_DEAD=$BRIDGE/downlink_dead.json
 DRY=${HATCH_HOOK_DRY_RUN:-0}
 
 now() { date '+%Y-%m-%d %H:%M:%S'; }
@@ -732,6 +733,46 @@ elif [ "$(astate ledger_corrupt_since)" -gt 0 ]; then
         wake "recovered" "{\"kind\":\"ledger_corrupt\",\"minutes\":$(( (NOW - lc_since) / 60 ))}"
       else
         silent "dry-run: would wake recovered ledger_corrupt"
+      fi
+    fi
+  fi
+fi
+
+# 下行连续失败告警闭环（issue #23）：ilink.py 在连续 5 次发送记
+# app_error 时写下 downlink_dead.json，下一次发送成功即清零并清除。
+# 首次发现立即告警，之后每小时复报（节流期间继续往下跑，不阻断正常
+# 消息拉取/唤醒）；文件清除且队列为空时补发 recovered（不抢占待处理
+# 用户消息）。与上面发送账本损坏的闭环同一形状。
+if [ -f "$DOWNLINK_DEAD" ]; then
+  dd_since=$(astate downlink_dead_since)
+  dd_last=$(astate downlink_dead_last)
+  if [ "$dd_since" -eq 0 ]; then
+    aset downlink_dead_since "$NOW"
+    aset downlink_dead_last "$NOW"
+    if [ "$DRY" != "1" ]; then
+      wake "downlink_dead" "{}"
+    else
+      silent "dry-run: would wake downlink_dead"
+    fi
+  elif [ $((NOW - dd_last)) -ge 3600 ]; then
+    aset downlink_dead_last "$NOW"
+    if [ "$DRY" != "1" ]; then
+      wake "downlink_dead" "{\"repeat\":true,\"minutes\":$(( (NOW - dd_since) / 60 ))}"
+    else
+      silent "dry-run: would repeat downlink_dead alert"
+    fi
+  fi
+elif [ "$(astate downlink_dead_since)" -gt 0 ]; then
+  if [ ! -s "$PENDING" ] || [ "$(queue_count "$PENDING")" -eq 0 ]; then
+    dd_since=$(astate downlink_dead_since)
+    dd_last=$(astate downlink_dead_last)
+    aset downlink_dead_since 0
+    aset downlink_dead_last 0
+    if [ "$dd_last" -gt 0 ]; then
+      if [ "$DRY" != "1" ]; then
+        wake "recovered" "{\"kind\":\"downlink_dead\",\"minutes\":$(( (NOW - dd_since) / 60 ))}"
+      else
+        silent "dry-run: would wake recovered downlink_dead"
       fi
     fi
   fi
