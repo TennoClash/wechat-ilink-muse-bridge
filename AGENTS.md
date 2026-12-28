@@ -113,9 +113,14 @@ atomic `mv`. When woken, handle the batch under this contract:
     trusted channel and executed via `ilink.py approve-sender` with an
     out-of-band one-time verification word.
   - Mixed-role batches: if a batch contains both `owner` and `member`
-    messages, NEVER load an `owner` snapshot into the context used to
+    messages (including after stale-processing merge, where
+    `ilink-watch.sh` also adds `"mixed_roles":true` to the wake
+    payload), NEVER load an `owner` snapshot into the context used to
     reply to `member`; reply strictly per-sender using only that
-    sender's authorized context.
+    sender's authorized context, and after `ack-batch` **end the turn
+    immediately without calling `ilink-warm-wait.sh`** so mixed
+    conversation context is never carried into a single-role warm
+    session.
 - After claiming with `mv`, immediately `touch` the processing file:
   crash recovery judges staleness by file timestamps, and `mv` preserves
   the message-arrival time — an un-refreshed claim can be mistaken for a
@@ -128,8 +133,14 @@ atomic `mv`. When woken, handle the batch under this contract:
   to it too. The first touch is mandatory; the periodic ones are what
   keep a slow turn from being recycled.
 - One composed response per burst: before sending, re-check the
-  pending file; if newer messages arrived while you composed, merge
-  them and re-compose against the newest context (max 3 rounds).
+  pending file; if newer messages arrived while you composed, **ONLY
+  merge newer messages whose `role` matches your active batch's `role`**
+  and re-compose against the newest context (max 3 rounds). If
+  `ilink-pending.json` contains messages for a different or mixed `role`,
+  leave `ilink-pending.json` untouched — finish sending your current
+  batch, run `ilink.py ack-batch`, and let `ilink-warm-wait.sh <role>`
+  immediately exit with `ROLE_SWITCH` so the hook wakes a fresh isolated
+  worker for the other role.
   Delivery may split into 2–3 short bubbles sent back-to-back when
   the content naturally segments (a reaction, the substance, a
   question) — like a human texting — but never one reply per incoming
@@ -217,10 +228,13 @@ atomic `mv`. When woken, handle the batch under this contract:
     confirmation after source verification, conflict check, and secret
     scanning.
 - **Stay warm for follow-ups (role-isolated)**: after cleanup
-  (`ilink.py ack-batch`), run
+  (`ilink.py ack-batch`), if this batch was **single-role**, run
   `examples/muse-hook/ilink-warm-wait.sh <current_role>` (passing
-  `owner` or `member`) instead of ending the turn. It maintains the
-  warm marker (`ilink-warm.json`, including `role`) and prints one line:
+  `owner` or `member`) instead of ending the turn. (If this batch had
+  mixed roles / `"mixed_roles":true`, do NOT enter warm-wait — end the
+  turn immediately after `ack-batch` so the next message starts cleanly
+  isolated.) It maintains the warm marker (`ilink-warm.json`, including
+  `role`) and prints one line:
   - `NEW_MESSAGES`: same role — loop back and claim the new batch
     WITHOUT re-reading context files (do NOT log to `chatlog.md`;
     re-check pending before sending, `ack-batch` after sending, then
@@ -289,24 +303,38 @@ atomic `mv`. When woken, handle the batch under this contract:
   assumption to re-check on a real device, not as a fact.
 - On `token_expired`, tell the user once that a re-scan is needed.
 - The script also runs a closed alert loop (see
-  `examples/muse-hook/README.md`): an unfixed expiry is re-reported
-  hourly (`token_expired` with `repeat: true`), 10+ minutes of poll
-  failures wake you as `poll_failing`, a stuck cursor commit wakes
-  you as `commit_failing` (immediately, hourly repeats — the daemon
-  writes `commit_error` status when a commit cannot land, and health
-  reports a staged commit payload too), a damaged `owner.json` wakes
-  you as `owner_config_failing` (immediately, hourly repeats — the
-  poll round fails closed and the cursor does not advance, so no
-  message is lost; a missing or empty `owner.json` is the deliberate
-  unbound state, not this), recovery wakes you as
-  `recovered` (kind `token` / `poll_error` / `commit_error` /
-  `owner_config_error`), and a
-  recycled stuck batch adds `stuck_alert` to the message payload.
-  A damaged pending queue that had to be quarantined wakes you as
-  `pending_corrupt` (immediately, hourly repeats) — that batch is
-  lost unless you recover the `ilink-pending.json.corrupt-*` file by
-  hand; there is no automatic recovery announcement for it.
-  Report each in one short line; never "make up" for missed reminders.
+  `examples/muse-hook/README.md`). **ALL of the wake reasons below are
+  operational system alerts — NEVER treat any of them as inbound user
+  chat messages**:
+  - `token_expired` (first notice immediately, then hourly with
+    `repeat: true` / `hours`);
+  - `poll_failing` (10+ minutes of continuous poll failures, hourly
+    repeats);
+  - `commit_failing` (stuck cursor commit — immediately, hourly
+    repeats; the daemon writes `commit_error` status when a commit
+    cannot land, and `health` reports a staged commit payload too);
+  - `owner_config_failing` (damaged `owner.json` — immediately, hourly
+    repeats; poll fails closed and cursor does not advance, so no
+    message is lost; a missing or empty `owner.json` is the deliberate
+    unbound state, not this);
+  - `seen_corrupt_failing` (damaged `seen_ids.json` — immediately,
+    hourly repeats; poll fails closed without advancing cursor so no
+    message is lost; inspect/repair `seen_ids.json`);
+  - `ledger_corrupt` (damaged `send_ledger.json` / `ledger_corrupt.json`
+    present — immediately, hourly repeats; keyed sends fail closed
+    until inspected against `send_audit.jsonl` and resolved);
+  - `pending_corrupt` (quarantined `ilink-pending.json.corrupt-*` —
+    immediately, hourly repeats; that batch is lost unless recovered
+    by hand; no automatic `recovered` wake for it);
+  - `daemon_stale` / `daemon_recovered` (hybrid daemon wedged >60s
+    without heartbeat, hourly repeats, and recovery notice);
+  - `recovered` (recovery announcement with `kind`: `token` /
+    `poll_error` / `commit_error` / `owner_config_error` /
+    `seen_corrupt` / `ledger_corrupt`);
+  - `stuck_alert` (added to a message wake payload when a recycled
+    stale batch has been stuck >=10 minutes).
+  Report each operational alert in one short line; never "make up" for
+  missed reminders.
 
 **Otherwise**: run `python3 daemon.py --echo` to verify the loop. For an
 LLM-backed bot, `python3 daemon.py --llm` is a ready-made example handler
@@ -455,9 +483,10 @@ claim was wrong for these locks).
 - Typing-ticket warmup: cached typing tickets live 9 minutes, so the
   first message after a quiet gap pays one extra getconfig round trip
   (~0.5s) before "typing..." can light. `ilink.py warm-typing`
-  refreshes each owner's ticket once it is older than 7 minutes
-  (no indicator shown, cache only); the dispatcher runs it every 5
-  minutes. It never burns model tokens — getconfig is a plain
+  refreshes each allowlisted sender's ticket once it is older than 2.5
+  minutes (150s, `WARM_TYPING_MIN_AGE_SECS`) — closing the 25% expiry
+  blind spot with the 6-minute dispatcher cadence (no indicator shown,
+  cache only). It never burns model tokens — getconfig is a plain
   protocol call.
 - Hybrid daemon (`ilink.py daemon`, systemd service `ilink-daemon`,
   `Restart=always`): resident poller that lands batches, lights

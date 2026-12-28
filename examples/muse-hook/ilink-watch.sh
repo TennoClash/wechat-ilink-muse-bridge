@@ -266,6 +266,26 @@ proc_active() {
   [ "$pm" -gt 0 ] && [ $((now2 - pm)) -lt 90 ]
 }
 
+# MUSE_EXT(A4/v1.3.4): detect mixed sender roles in pending (e.g. after PR #27
+# stale-processing merge of an owner batch with a newer member batch).
+pending_mixed_roles() {
+  [ -s "$PENDING" ] || return 1
+  local nroles
+  nroles=$(jq -r '[.msgs[]?.role // empty] | unique | length' "$PENDING" 2>/dev/null || echo 0)
+  case "$nroles" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$nroles" -gt 1 ]
+}
+
+# MUSE_EXT(A4/v1.3.4): detect when active processing and waiting pending belong
+# to different role sets so proc_active deferral is explicitly logged.
+proc_pending_cross_role() {
+  [ -s "$PROC" ] && [ -s "$PENDING" ] || return 1
+  local pr mr
+  pr=$(jq -r '[.msgs[]?.role // empty] | unique | join(",")' "$PROC" 2>/dev/null || echo "")
+  mr=$(jq -r '[.msgs[]?.role // empty] | unique | join(",")' "$PENDING" 2>/dev/null || echo "")
+  [ -n "$pr" ] && [ -n "$mr" ] && [ "$pr" != "$mr" ]
+}
+
 # Hybrid 告警同步：daemon 活着时，拉消息和 token/轮询状态都在 daemon
 # 那边，本函数只按 daemon 每轮写的状态文件（ilink-daemon-status.json）
 # 跑同一套告警状态机（过期首报+每小时复报、轮询失败满 10 分钟才报+
@@ -734,7 +754,11 @@ if [ -s "$PENDING" ]; then
       log "warm worker on duty, $cnt pending left to it"
       silent "warm worker on duty"
     elif proc_active; then
-      log "worker actively processing, $cnt pending left to it"
+      if proc_pending_cross_role; then
+        log "cross-role pending deferred until active worker finishes (proc_active)"
+      else
+        log "worker actively processing, $cnt pending left to it"
+      fi
       silent "worker actively processing"
     else
       # 卡住告警：积压起点距今 >=10 分钟且距上次告警 >=1 小时，随 wake 带出
@@ -746,6 +770,9 @@ if [ -s "$PENDING" ]; then
          && [ $((NOW - stuck_last)) -ge 3600 ]; then
         aset stuck_last "$NOW"
         extra=",\"stuck_alert\":true,\"stuck_minutes\":$(( (NOW - stuck_since) / 60 ))"
+      fi
+      if pending_mixed_roles; then
+        extra="${extra},\"mixed_roles\":true"
       fi
       wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
     fi
@@ -983,9 +1010,16 @@ else
           log "warm worker on duty, batch left to it"
           silent "warm worker on duty"
         elif [ -z "$recovered" ] && proc_active; then
-          log "worker actively processing, batch left to it"
+          if proc_pending_cross_role; then
+            log "cross-role pending deferred until active worker finishes (proc_active)"
+          else
+            log "worker actively processing, batch left to it"
+          fi
           silent "worker actively processing"
         else
+          if pending_mixed_roles; then
+            rec_extra="${rec_extra},\"mixed_roles\":true"
+          fi
           wake "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$rec_extra}"
         fi
       fi

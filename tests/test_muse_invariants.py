@@ -86,6 +86,24 @@ class MuseInvariantsTests(unittest.TestCase):
         ):
             self.assertTrue((ROOT / rel).is_file(), f"missing doc: {rel}")
 
+    def test_v134_b_level_risk_mitigations_present(self):
+        agents = self._read("AGENTS.md")
+        for needle in (
+            "seen_corrupt_failing",
+            "ledger_corrupt",
+            "daemon_stale",
+            '"mixed_roles":true',
+            "ONLY\n  merge newer messages whose `role` matches",
+            "end the turn\n    immediately without calling `ilink-warm-wait.sh`",
+        ):
+            self.assertIn(needle, agents, f"AGENTS.md missing v1.3.4 mitigation: {needle!r}")
+        watch = self._read("examples/muse-hook/ilink-watch.sh")
+        self.assertIn('[[ "$out" == SEEN_CORRUPT* ]]', watch)
+        self.assertIn('[ -z "$out" ] || [[ "$out" == POLL_ERROR* ]]', watch)
+        self.assertIn("pending_mixed_roles", watch)
+        self.assertIn("proc_pending_cross_role", watch)
+        self.assertIn(r'\"mixed_roles\":true', watch)
+
 
 if __name__ == "__main__":
     unittest.main()

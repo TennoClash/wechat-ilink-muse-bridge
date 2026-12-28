@@ -1,7 +1,7 @@
 # 上游主仓更新兼容与同步 SOP（Upstream Sync & Rollback）
 
 本仓库为 `gfydfhcf/wechat-ilink-muse-bridge` 的 Muse 精简加固 Fork（`TennoClash/wechat-ilink-muse-bridge`），
-基线锁定于上游 commit `30e9a25c941abe461256e5f6bb636ade4ed5bbc5`（2026-12-24）。
+初版基线 `30e9a25`（2026-12-24），当前已合并同步至上游 **`v1.3.4`** (`ebf7766`，2026-12-28；`v1.3.4` 合并前 `muse-hardened` 回滚点：`7f83bae`)。
 
 ---
 

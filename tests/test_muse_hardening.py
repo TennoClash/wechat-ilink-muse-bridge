@@ -875,5 +875,131 @@ class AdversarialBindAndHybridTests(_IsolatedCase):
         self.assertEqual(len(send_calls), 1)
 
 
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("bash") and shutil.which("jq"),
+    "POSIX bash + jq required",
+)
+class V134RiskMitigationTests(_IsolatedCase):
+    """Regression tests for the 3 B-level risks audited during the v1.3.4 merge."""
+
+    def _make_watch_sandbox(self):
+        calls = os.path.join(self.tmp, "watch_calls.log")
+        open(calls, "w").close()
+        runtime = os.path.join(self.tmp, "runtime.sh")
+        with open(runtime, "w", encoding="utf-8") as f:
+            f.write(
+                'log() { echo "LOG $*" >> "$TRACE_CALLS"; }\n'
+                'silent() { echo "SILENT $*" >> "$TRACE_CALLS"; exit 0; }\n'
+                'wake() { echo "WAKE $1 $2" >> "$TRACE_CALLS"; exit 0; }\n'
+            )
+        fake_ilink = os.path.join(self.data, "ilink.py")
+        with open(fake_ilink, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+                "if cmd == 'poll':\n"
+                "    print('{\"msgs\":[],\"commit\":{\"cursor\":\"C1\",\"ids\":[]}}')\n"
+                "sys.exit(0)\n"
+            )
+        with open(os.path.join(self.data, "owner.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "owner_id": "fake-owner-01",
+                "owner_ids": ["fake-owner-01"],
+                "member_ids": ["fake-member-01"],
+                "roles": {"fake-owner-01": "owner", "fake-member-01": "member"},
+            }, f)
+        watch_src = os.path.join(ROOT, "examples", "muse-hook", "ilink-watch.sh")
+        watch_copy = os.path.join(self.tmp, "watch.sh")
+        with open(watch_src, encoding="utf-8") as f:
+            script = f.read().replace('-cmin +"$STALE_PROC_MIN"', "-mmin +10")
+        with open(watch_copy, "w", encoding="utf-8") as f:
+            f.write(script)
+        return watch_copy, runtime, calls
+
+    def _run_watch(self, script, runtime, calls):
+        open(calls, "w").close()
+        env = dict(os.environ)
+        env.update({
+            "ILINK_DATA_DIR": self.data,
+            "ILINK_HOOK_STATE_DIR": self.state,
+            "ILINK_HOOK_STATE": self.state,
+            "HATCH_HOOK_RUNTIME": runtime,
+            "HATCH_HOOK_DRY_RUN": "0",
+            "TRACE_CALLS": calls,
+        })
+        r = subprocess.run(["bash", script], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(calls, encoding="utf-8") as f:
+            return f.read()
+
+    def test_stale_merge_owner_plus_member_flags_mixed_roles_and_rejects_warm(self):
+        script, runtime, calls = self._make_watch_sandbox()
+        proc = os.path.join(self.state, "ilink-processing.json")
+        pend = os.path.join(self.state, "ilink-pending.json")
+        warm = os.path.join(self.state, "ilink-warm.json")
+        now = int(time.time())
+        with open(proc, "w", encoding="utf-8") as f:
+            json.dump({"msgs": [{
+                "message_id": 101, "from_user_id": "fake-owner-01",
+                "sender_id": "fake-owner-01", "role": "owner", "text": "owner msg",
+            }]}, f)
+        os.utime(proc, (now - 900, now - 900))
+        with open(pend, "w", encoding="utf-8") as f:
+            json.dump({"msgs": [{
+                "message_id": 102, "from_user_id": "fake-member-01",
+                "sender_id": "fake-member-01", "role": "member", "text": "member msg",
+            }]}, f)
+        # Active owner warm worker MUST NOT swallow the merged mixed-role batch
+        with open(warm, "w", encoding="utf-8") as f:
+            json.dump({"since": now - 10, "activity": now - 10,
+                       "heartbeat": now, "until": now + 600, "role": "owner"}, f)
+
+        out = self._run_watch(script, runtime, calls)
+        self.assertFalse(os.path.exists(proc))
+        with open(pend, encoding="utf-8") as f:
+            merged = json.load(f)["msgs"]
+        self.assertEqual([m["message_id"] for m in merged], [101, 102])
+        self.assertIn("WAKE pending_wechat_messages", out)
+        self.assertIn('"mixed_roles":true', out)
+
+        # Warm waiter running as owner MUST emit ROLE_SWITCH and clear warm marker
+        warm_sh = os.path.join(ROOT, "examples", "muse-hook", "ilink-warm-wait.sh")
+        env = dict(os.environ)
+        env.update({"ILINK_HOOK_STATE_DIR": self.state, "ILINK_WARM_IDLE": "5", "ILINK_WARM_POLL": "1"})
+        rw = subprocess.run(["bash", warm_sh, "owner"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(rw.returncode, 0, rw.stderr)
+        self.assertEqual(rw.stdout.strip(), "ROLE_SWITCH")
+        self.assertFalse(os.path.exists(warm))
+
+    def test_proc_active_cross_role_defers_safely_then_wakes_cleanly(self):
+        script, runtime, calls = self._make_watch_sandbox()
+        proc = os.path.join(self.state, "ilink-processing.json")
+        pend = os.path.join(self.state, "ilink-pending.json")
+        with open(proc, "w", encoding="utf-8") as f:
+            json.dump({"msgs": [{
+                "message_id": 201, "from_user_id": "fake-owner-01",
+                "sender_id": "fake-owner-01", "role": "owner", "text": "owner active",
+            }]}, f)
+        with open(pend, "w", encoding="utf-8") as f:
+            json.dump({"msgs": [{
+                "message_id": 202, "from_user_id": "fake-member-01",
+                "sender_id": "fake-member-01", "role": "member", "text": "member waiting",
+            }]}, f)
+
+        # While owner processing is active (<90s), do NOT clobber proc; log cross-role deferral
+        out1 = self._run_watch(script, runtime, calls)
+        self.assertNotIn("WAKE", out1)
+        self.assertIn("cross-role pending deferred", out1)
+        self.assertIn("SILENT worker actively processing", out1)
+        self.assertTrue(os.path.exists(proc))
+
+        # Once active worker finishes ack-batch (deletes proc), next round wakes member cleanly
+        os.remove(proc)
+        out2 = self._run_watch(script, runtime, calls)
+        self.assertIn("WAKE pending_wechat_messages", out2)
+        self.assertNotIn('"mixed_roles":true', out2)
+
+
 if __name__ == "__main__":
     unittest.main()
