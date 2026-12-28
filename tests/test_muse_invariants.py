@@ -91,6 +91,7 @@ class MuseInvariantsTests(unittest.TestCase):
         for needle in (
             "seen_corrupt_failing",
             "ledger_corrupt",
+            "downlink_dead",
             "daemon_stale",
             '"mixed_roles":true',
             "ONLY\n  merge newer messages whose `role` matches",
@@ -100,6 +101,8 @@ class MuseInvariantsTests(unittest.TestCase):
         watch = self._read("examples/muse-hook/ilink-watch.sh")
         self.assertIn('[[ "$out" == SEEN_CORRUPT* ]]', watch)
         self.assertIn('[ -z "$out" ] || [[ "$out" == POLL_ERROR* ]]', watch)
+        self.assertIn("DOWNLINK_DEAD=", watch)
+        self.assertIn('wake "downlink_dead"', watch)
         self.assertIn("pending_mixed_roles", watch)
         self.assertIn("proc_pending_cross_role", watch)
         self.assertIn(r'\"mixed_roles\":true', watch)

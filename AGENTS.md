@@ -323,6 +323,10 @@ atomic `mv`. When woken, handle the batch under this contract:
   - `ledger_corrupt` (damaged `send_ledger.json` / `ledger_corrupt.json`
     present — immediately, hourly repeats; keyed sends fail closed
     until inspected against `send_audit.jsonl` and resolved);
+  - `downlink_dead` (5+ consecutive `app_error` outbound send failures /
+    `downlink_dead.json` present, e.g. silent `ret=0` drops without
+    `message_id` — immediately, hourly repeats; clears automatically on
+    the next successful send);
   - `pending_corrupt` (quarantined `ilink-pending.json.corrupt-*` —
     immediately, hourly repeats; that batch is lost unless recovered
     by hand; no automatic `recovered` wake for it);
@@ -330,7 +334,7 @@ atomic `mv`. When woken, handle the batch under this contract:
     without heartbeat, hourly repeats, and recovery notice);
   - `recovered` (recovery announcement with `kind`: `token` /
     `poll_error` / `commit_error` / `owner_config_error` /
-    `seen_corrupt` / `ledger_corrupt`);
+    `seen_corrupt` / `ledger_corrupt` / `downlink_dead`);
   - `stuck_alert` (added to a message wake payload when a recycled
     stale batch has been stuck >=10 minutes).
   Report each operational alert in one short line; never "make up" for

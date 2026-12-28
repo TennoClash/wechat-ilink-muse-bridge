@@ -49,6 +49,8 @@ def _pin_dirs(data_dir, state_dir):
     ilink.CONTACTS_LOCK_FILE = os.path.join(data_dir, "contacts.lock")
     ilink.SEEN_FILE = os.path.join(data_dir, "seen_ids.json")
     ilink.SEND_AUDIT_FILE = os.path.join(data_dir, "send_audit.jsonl")
+    ilink.SEND_APP_ERROR_STREAK_FILE = os.path.join(data_dir, "send_app_error_streak.json")
+    ilink.DOWNLINK_DEAD_STATE_FILE = os.path.join(data_dir, "downlink_dead.json")
     ilink.SEND_LEDGER_FILE = os.path.join(data_dir, "send_ledger.json")
     ilink.SEND_LEDGER_LOCK_FILE = os.path.join(data_dir, "send_ledger.lock")
     ilink.QUOTE_CACHE_FILE = os.path.join(data_dir, "quote_cache.json")
@@ -81,6 +83,8 @@ _ILINK_PATH_ATTRS = (
     "CONTACTS_LOCK_FILE",
     "SEEN_FILE",
     "SEND_AUDIT_FILE",
+    "SEND_APP_ERROR_STREAK_FILE",
+    "DOWNLINK_DEAD_STATE_FILE",
     "SEND_LEDGER_FILE",
     "SEND_LEDGER_LOCK_FILE",
     "QUOTE_CACHE_FILE",
